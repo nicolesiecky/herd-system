@@ -1089,9 +1089,13 @@ def _safe_top_models(raw_map: Any, limit: int = 4) -> tuple[dict[str, Any], list
 def _collect_colab_fallback_hint() -> dict[str, Any] | None:
     """Inspect local Colab Maya / colab-cli state without claiming stale files are live."""
     home = Path.home()
-    colab_state_dir = home / ".config" / "herd" / "colab-maya"
+    env_state_dir = os.environ.get("HERD_COLAB_STATE_DIR")
+    colab_state_dir = (
+        Path(env_state_dir).expanduser() if env_state_dir else home / ".config" / "herd" / "colab-maya"
+    )
     configured_sessions: list[str] = []
     live_sessions: list[str] = []
+    seen_sessions: set[str] = set()
     if colab_state_dir.is_dir():
         for p in sorted(colab_state_dir.glob("*.json")):
             if not p.is_file() or p.name.endswith(".tmp"):
@@ -1103,6 +1107,11 @@ def _collect_colab_fallback_hint() -> dict[str, Any] | None:
             if not isinstance(data, dict) or not isinstance(data.get("session"), str) or not data.get("preset"):
                 continue
             sess_name = data["session"]
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}", sess_name):
+                continue
+            if sess_name in seen_sessions:
+                continue
+            seen_sessions.add(sess_name)
             configured_sessions.append(sess_name)
             try:
                 st = colab_session_status(sess_name)
@@ -1111,9 +1120,16 @@ def _collect_colab_fallback_hint() -> dict[str, Any] | None:
             except Exception:
                 pass
 
+    env_colab_bin = os.environ.get("HERD_COLAB_BIN")
+    local_colab_bin = home / ".local" / "bin" / "colab"
+    has_colab_bin = bool(
+        (env_colab_bin and (shutil.which(env_colab_bin) or Path(env_colab_bin).expanduser().is_file()))
+        or shutil.which("colab")
+        or local_colab_bin.is_file()
+    )
     cli_configured = False
     sessions_file = home / ".config" / "colab-cli" / "sessions.json"
-    if shutil.which("colab") and sessions_file.is_file():
+    if has_colab_bin and sessions_file.is_file():
         try:
             sess_data = json.loads(sessions_file.read_text(encoding="utf-8"))
             cli_configured = isinstance(sess_data, (dict, list)) and bool(sess_data)
