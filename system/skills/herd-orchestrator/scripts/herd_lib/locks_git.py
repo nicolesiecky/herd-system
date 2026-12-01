@@ -575,7 +575,9 @@ def _validate_cli_ref(raw: str | None, flag_name: str) -> str | None:
 
 
 def _read_sanitized_body_file(body_file: str, repo_top: Path) -> str:
-    p = Path(body_file).expanduser().resolve()
+    raw_p = Path(body_file).expanduser()
+    p = raw_p if raw_p.is_file() else (repo_top / raw_p if not raw_p.is_absolute() else raw_p)
+    p = p.resolve()
     if not p.is_file():
         raise HerdError(f"Body file not found: {p}", code=2)
     return sanitize_herd_doc_text(p.read_text(encoding="utf-8"), repo_top)
@@ -592,7 +594,11 @@ def _latest_review_verdict(herd_dir: Path) -> tuple[Path, int, str] | None:
     # Anchor strictly to "## Verdict" heading first so later body prose never masks a header verdict.
     heading_match = re.search(r"(?im)^##\s*Verdict\s*\n+([^\n]+)", text)
     if heading_match:
-        tok = re.match(r"^\s*(?:[-*]\s*)?[`*]{0,4}(APPROVE|CHANGES_REQUESTED|BLOCKED)[`*]{0,4}\b", heading_match.group(1), re.I)
+        tok = re.match(
+            r"^\s*(?:[-*]\s*)?(?:[`*]{0,4}Verdict[`*]{0,4}\s*:\s*)?[`*]{0,4}(APPROVE|CHANGES_REQUESTED|BLOCKED)[`*]{0,4}\b",
+            heading_match.group(1),
+            re.I,
+        )
         return rev_rep, rev_num, tok.group(1).upper() if tok else "UNKNOWN"
 
     head_lines = "\n".join(text.splitlines()[:25])
