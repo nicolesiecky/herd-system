@@ -498,6 +498,7 @@ process.exit(1);
       fs.writeFileSync(path.join(failBin, 'hc'), hcFailMock, { mode: 0o755 });
       const env = {
         ...process.env,
+        HOME: failRoot,
         PATH: `${failBin}${path.delimiter}${process.env.PATH || ''}`,
         HC_TERMINAL_ID: 't501',
         HERD_OBSIDIAN_VAULT: tmpVault,
@@ -566,6 +567,121 @@ process.exit(1);
       assertExit(resC, 0, 'dispatch-review --backend claude on codex space');
       assert.match(resC.stdout, /Dispatched REVIEWER-CLAUDE review REV-003 -> spawned review-claude-003/);
 
+      // Case C2: Default dispatch-review WITH matching Codex Panel 4 must STILL spawn a fresh chat (context=fresh), never hc send t504
+      const resFresh = runSync(
+        'herd-ctl',
+        ['dispatch-review', '--cwd', failRepo, '--scope', 'default fresh context on matching codex panel 4'],
+        { env }
+      );
+      assertExit(resFresh, 0, 'dispatch-review default fresh context');
+      assert.match(resFresh.stdout, /Dispatched REVIEWER-CODEX review REV-004 -> spawned review-codex-004 .*context=fresh/);
+
+      // Case C3: Explicit --reuse-session opts back into sending to persistent Panel 4 (t504)
+      const resReuse = runSync(
+        'herd-ctl',
+        ['dispatch-review', '--reuse-session', '--cwd', failRepo, '--scope', 'explicit reuse-session check'],
+        { env }
+      );
+      assertExit(resReuse, 0, 'dispatch-review --reuse-session');
+      assert.match(resReuse.stdout, /Dispatched STANDARD review REV-005 -> reviewer \(t504\) \| context=reuse-session/);
+
+      // Case C4: Gemini Panel 4 without --backend spawns gemini-reviewer-carbon in fresh context
+      writeHcState([
+        {
+          address: 't501',
+          state: 'live',
+          cwd: failRepo,
+          status: { state: 'idle', app: 'antigravity' },
+          foreground: { name: 'agy', argv: ['agy', '--model', 'gemini-pro-orchestrator-neon'] },
+          labels: { 'herd.role': 'orchestrator', 'herd.agent': 'neon', 'herd.space_name': 'FailSpace' },
+        },
+        {
+          address: 't505',
+          state: 'live',
+          cwd: failRepo,
+          status: { state: 'idle', app: 'antigravity' },
+          foreground: { name: 'agy', argv: ['agy', '--model', 'gemini-4-carbon-high'] },
+          labels: { 'herd.role': 'reviewer', 'herd.agent': 'gemini-reviewer-carbon', 'herd.model': 'Gemini 4 Carbon (High)', 'herd.space_name': 'FailSpace' },
+        },
+        {
+          address: 't99',
+          state: 'live',
+          cwd: failRepo,
+          template: 'gemini-reviewer-xhigh',
+          status: { state: 'working', app: 'antigravity' },
+          labels: {},
+        },
+      ]);
+      const resGemPanel = runSync(
+        'herd-ctl',
+        ['dispatch-review', '--cwd', failRepo, '--scope', 'gemini panel 4 auto-template check'],
+        { env }
+      );
+      assertExit(resGemPanel, 0, 'dispatch-review with Gemini Panel 4');
+      assert.match(resGemPanel.stdout, /Dispatched REVIEWER-GEMINI review REV-006 -> spawned review-gemini-006 .*context=fresh/);
+
+      // Case C5: Explicit --backend gemini --reuse-session on live Gemini Panel 4 (t505) sends to t505 without spawning
+      const resGemReuse = runSync(
+        'herd-ctl',
+        ['dispatch-review', '--backend', 'gemini', '--reuse-session', '--cwd', failRepo, '--scope', 'explicit gemini reuse check'],
+        { env }
+      );
+      assertExit(resGemReuse, 0, 'dispatch-review --backend gemini --reuse-session');
+      assert.match(resGemReuse.stdout, /Dispatched STANDARD review REV-007 -> reviewer \(t505\) \| context=reuse-session/);
+
+      // Case C6: Explicit --backend colab --reuse-session must fail closed (exit 2)
+      const resColabReuse = runSync(
+        'herd-ctl',
+        ['dispatch-review', '--backend', 'colab', '--reuse-session', '--cwd', failRepo, '--scope', 'colab reuse invalid'],
+        { env }
+      );
+      assertExit(resColabReuse, 2, 'dispatch-review --backend colab --reuse-session must fail closed');
+
+      // Case C7: Standard dispatch-review (without --ultra) on an Ultra Panel 4 MUST remain standard (not silently escalate)
+      const ultraPanels = [
+        ['Claude Opus 5.5 (High)', 'agy', ['agy', '--model', 'claude-opus-5-5-high'], 'review-claude-008', 'claude-reviewer', 'Claude Sonnet 5.5 (High)'],
+        ['GPT-5.6 Terra (ULTRA)', 'codex', ['codex', '-p', 'reviewer-ultra'], 'review-codex-009', 'codex-reviewer', 'gpt-5.6-terra (MAX)'],
+        ['Gemini 4 Neon (XHigh)', 'agy', ['agy', '--model', 'gemini-4-neon-xhigh'], 'review-gemini-010', 'gemini-reviewer-carbon', 'gemini-4-carbon-high (Gemini Carbon Fallback)'],
+      ];
+      ultraPanels.forEach(([modelLabel, appName, argv, expWorker, expTmpl, expModel], idx) => {
+        writeHcState([
+          {
+            address: 't501',
+            state: 'live',
+            cwd: failRepo,
+            status: { state: 'idle', app: 'antigravity' },
+            foreground: { name: 'agy', argv: ['agy', '--model', 'gemini-pro-orchestrator-neon'] },
+            labels: { 'herd.role': 'orchestrator', 'herd.agent': 'neon', 'herd.space_name': 'FailSpace' },
+          },
+          {
+            address: 't506',
+            state: 'live',
+            cwd: failRepo,
+            status: { state: 'idle', app: appName },
+            foreground: { name: appName === 'codex' ? 'codex' : 'agy', argv },
+            labels: { 'herd.role': 'reviewer', 'herd.agent': expTmpl, 'herd.model': modelLabel, 'herd.space_name': 'FailSpace' },
+          },
+          {
+            address: 't99',
+            state: 'live',
+            cwd: failRepo,
+            template: 'gemini-reviewer-xhigh',
+            status: { state: 'working', app: 'antigravity' },
+            labels: {},
+          },
+        ]);
+        const rStd = runSync(
+          'herd-ctl',
+          ['dispatch-review', '--cwd', failRepo, '--scope', `standard review on ${modelLabel}`],
+          { env }
+        );
+        assertExit(rStd, 0, `standard review on ${modelLabel}`);
+        assert.ok(rStd.stdout.includes(`spawned ${expWorker}`), `expected ${expWorker}, got: ${rStd.stdout}`);
+        const reqNum = String(8 + idx).padStart(3, '0');
+        const reqBody = fs.readFileSync(path.join(failRepo, '.herd', 'reviews', `REQ-${reqNum}.md`), 'utf8');
+        assert.ok(reqBody.includes(`\`${expModel}\` (\`context=fresh\`)`), `REQ-${reqNum}.md must record ${expModel} (not Ultra)`);
+      });
+
       const loggedCalls = fs
         .readFileSync(failLog, 'utf8')
         .trim()
@@ -576,7 +692,15 @@ process.exit(1);
       assert.ok(loggedCalls.some((c) => c[0] === 'kill' && c[1] === 'review-xhigh-002'));
       assert.ok(loggedCalls.some((c) => c[0] === 'rm' && c[1] === 'review-xhigh-002'));
       assert.ok(loggedCalls.some((c) => c[0] === 'run' && c.includes('review-claude-003') && c.includes('claude-reviewer')));
-      assert.equal(loggedCalls.some((c) => c[0] === 'send' && c[1] === 't504'), false, 'must NOT send to Codex Panel 4 when --backend claude');
+      assert.ok(loggedCalls.some((c) => c[0] === 'run' && c.includes('review-codex-004') && c.includes('codex-reviewer')));
+      assert.ok(loggedCalls.some((c) => c[0] === 'run' && c.includes('review-gemini-006') && c.includes('gemini-reviewer-carbon')));
+      assert.ok(loggedCalls.some((c) => c[0] === 'run' && c.includes('review-claude-008') && c.includes('claude-reviewer')));
+      assert.ok(loggedCalls.some((c) => c[0] === 'run' && c.includes('review-codex-009') && c.includes('codex-reviewer')));
+      assert.ok(loggedCalls.some((c) => c[0] === 'run' && c.includes('review-gemini-010') && c.includes('gemini-reviewer-carbon')));
+      const sendT504Calls = loggedCalls.filter((c) => c[0] === 'send' && c[1] === 't504');
+      assert.equal(sendT504Calls.length, 1, 'hc send t504 must happen ONLY on explicit --reuse-session');
+      const sendT505Calls = loggedCalls.filter((c) => c[0] === 'send' && c[1] === 't505');
+      assert.equal(sendT505Calls.length, 1, 'hc send t505 must happen ONLY on explicit --backend gemini --reuse-session');
 
       // Case D: Herd-Agent explicit override and template inference in git-record
       fs.writeFileSync(path.join(failRepo, '.herd', 'reviews', 'REV-001.md'), '# REV-001\nAPPROVE\n', 'utf8');
@@ -1158,7 +1282,44 @@ process.exit(1);
       const unavailPace = JSON.parse(runSync('herd-ctl', ['usage', '--json', '--config', tmpSchedConfig], { env }).stdout);
       assert.equal(unavailPace.pacing, 'PACE');
       assert.ok(Array.isArray(unavailPace.reasons) && unavailPace.reasons.some((r) => /fallback soft cap/i.test(r)));
-      return 'verified AGY GREEN/PACE/HOLD, empty-resetsAt TELEMETRY_UNAVAILABLE + 40M token fallback, and provider-aware backend gating';
+      assert.ok(
+        Array.isArray(unavailPace.available_review_fallbacks)
+        && unavailPace.available_review_fallbacks.some((f) => f.backend === 'codex' && f.remaining_pct === 90),
+        'usage --json must report Codex fallback headroom under claude backend'
+      );
+      assert.ok(
+        Array.isArray(unavailPace.agy?.top_models_today)
+        && unavailPace.agy.top_models_today[0]?.model === 'gemini-4-hydrogen-xhigh',
+        'usage --json must report agy.top_models_today'
+      );
+
+      // Malformed todayTokensByModel (non-numeric strings, null, bool, non-dict) must NOT crash usage or schedule
+      const agyUsagePath = path.join(schedHome, '.local', 'state', 'omarchy', 'agents', 'usage', 'agy.json');
+      const malformedPayload = JSON.parse(fs.readFileSync(agyUsagePath, 'utf8'));
+      malformedPayload.todayTokensByModel = {
+        good: 123,
+        bad: 'not-a-number',
+        nullVal: null,
+        flag: true,
+        nanVal: 'nan',
+      };
+      fs.writeFileSync(agyUsagePath, JSON.stringify(malformedPayload), 'utf8');
+      const malformedRes = runSync('herd-ctl', ['usage', '--json', '--config', tmpSchedConfig], { env });
+      assertExit(malformedRes, 0, 'usage --json with malformed todayTokensByModel entries');
+      const malformedParsed = JSON.parse(malformedRes.stdout);
+      assert.deepEqual(malformedParsed.agy?.top_models_today, [{ model: 'good', tokens: 123 }]);
+      const schedMalformedRes = runSync('herd-ctl', ['schedule', '--config', tmpSchedConfig, 'status', '--json'], { env });
+      assertExit(schedMalformedRes, 0, 'schedule status with malformed todayTokensByModel entries');
+
+      malformedPayload.todayTokensByModel = ['not-a-dict'];
+      fs.writeFileSync(agyUsagePath, JSON.stringify(malformedPayload), 'utf8');
+      const listTypeRes = runSync('herd-ctl', ['usage', '--json', '--config', tmpSchedConfig], { env });
+      assertExit(listTypeRes, 0, 'usage --json with non-dict todayTokensByModel');
+      assert.deepEqual(JSON.parse(listTypeRes.stdout).agy?.top_models_today, []);
+
+      // Restore clean fixture before next test
+      writeUsageFixture(schedHome, { agy5hPct: 0.1, codexPct: 0.1 });
+      return 'verified AGY GREEN/PACE/HOLD, empty-resetsAt TELEMETRY_UNAVAILABLE + 40M token fallback, review fallback hints, malformed telemetry resilience, and provider-aware backend gating';
     });
 
     await runCheck('queue.crud_and_schedule_status_matrix', 'schedule', 'queue project/task CRUD and schedule status across GREEN/PACE/HOLD/unavailable telemetry', () => {
