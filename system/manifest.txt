@@ -7,7 +7,6 @@ dir|skills/herd-new|$HOME/.agents/skills/herd-new
 dir|colab-maya|$HOME/.local/share/herd/colab-maya
 file|herdr-core/templates/neon-orchestrator.md|$HOME/.config/herdr-core/templates/neon-orchestrator.md
 file|herdr-core/templates/carbon-architect.md|$HOME/.config/herdr-core/templates/carbon-architect.md
-file|herdr-core/templates/argon-architect.md|$HOME/.config/herdr-core/templates/argon-architect.md
 file|herdr-core/templates/hydrogen-executor.md|$HOME/.config/herdr-core/templates/hydrogen-executor.md
 file|herdr-core/templates/claude-reviewer.md|$HOME/.config/herdr-core/templates/claude-reviewer.md
 file|herdr-core/templates/claude-reviewer-opus.md|$HOME/.config/herdr-core/templates/claude-reviewer-opus.md

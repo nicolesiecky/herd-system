@@ -52,7 +52,7 @@ const SUITE_DETAILS: Record<string, { scope: string; tools: string[] }> = {
     tools: ['YAML + JSON validation', 'graphify global list/query', 'Isolated memory learn/sync test'],
   },
   'live-4panel-agents': {
-    scope: 'Checks live 4-panel Herd System session, Carbon/Argon arch reports, Hydrogen tasks, and role-tagged commits.',
+    scope: 'Checks live 4-panel Herd System session, Carbon arch reports, Hydrogen tasks, and role-tagged commits.',
     tools: ['herd-ctl status --space', 'Lock conflict exit-2 proof', '4-role Git trailer verification'],
   },
 };

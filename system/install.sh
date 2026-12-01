@@ -71,6 +71,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 mkdir -p "$HOME/.local/bin" "$HOME/.gemini/config/skills" "$HOME/.codex/skills"
+rm -f "$HOME/.config/herdr-core/templates/argon-architect.md"
 chmod +x "$HOME/.agents/skills/herd-orchestrator/scripts/herd-ctl"
 chmod +x "$HOME/.local/share/herd/colab-maya/"*.sh "$HOME/.local/share/herd/colab-maya/colab_maya.py"
 
