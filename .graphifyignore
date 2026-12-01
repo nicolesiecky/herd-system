@@ -1,0 +1,9 @@
+*.d.ts
+*.min.js
+*.map
+cook/stills/
+cook/compare/
+tests/results/
+**/latest-result.json
+tests/skills/all-skills-combined/obsidian-graph-live.png
+app/src/data/studio-snapshot.json

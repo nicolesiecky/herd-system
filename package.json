@@ -1,0 +1,17 @@
+{
+  "name": "herd-system",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "4-Panel Herdr Multi-Agent Orchestration System, Studio Second-Brain, Skill Test Matrix & Control Plane UI",
+  "scripts": {
+    "system:sync": "bash system/sync-from-live.sh",
+    "system:install": "bash system/install.sh",
+    "system:parity": "bash system/check-parity.sh",
+    "app:data": "node app/scripts/generate-data.mjs",
+    "app:dev": "npm --prefix app run dev",
+    "app:build": "node app/scripts/generate-data.mjs && npm --prefix app run build",
+    "test": "node tests/run-all.mjs",
+    "verify": "bash system/check-parity.sh && npm run app:build && node tests/run-all.mjs"
+  }
+}

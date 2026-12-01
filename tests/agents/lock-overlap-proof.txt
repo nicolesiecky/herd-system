@@ -1,0 +1,3 @@
+LOCK CONFLICT for owner=executor:
+  - 'app/index.html' overlaps lock held by [neon-internal] task=CORE-APP on 'app' ()
+OVERLAP_CHECK_EXIT=2

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.taste-skill/
+__pycache__/
+*.pyc
+*.tmp
+.locks.flock
+tests/results/*.tmp.json
+**/latest-result.json
+tests/results/latest-report.json
+tests/skills/all-skills-combined/obsidian-graph-live.png
+app/src/data/studio-snapshot.json

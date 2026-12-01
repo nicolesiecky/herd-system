@@ -1,0 +1,4222 @@
+#!/usr/bin/env python3
+"""herd-ctl: Orchestration CLI for the 4-panel Herdr multi-agent workflow.
+
+Manages:
+  - Multi-space role discovery & labeling (Neon, Carbon/Argon, Hydrogen, Claude/Codex)
+  - Git-first .herd/ workspace initialization & persistent MEMORY.md
+  - Atomic non-overlapping file/scope locks (.herd/LOCKS.md)
+  - Per-agent Git audit commits & history (herd-ctl git-record / git-history)
+  - Git worktrees (herd-ctl worktree) & GitHub PRs/Issues (herd-ctl pr / issue)
+  - Live Omarchy usage monitoring & 5h-window pacing (herd-ctl usage)
+  - Multi-project round-robin queue & scheduler (herd-ctl queue / schedule)
+  - Structured dispatches (architect, executor, review, intake) & 2x2 bootstrap
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+SKILL_TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+DEFAULT_SCHEDULER_CONFIG = Path.home() / ".config" / "herd" / "scheduler.json"
+USAGE_STATE_DIR = Path.home() / ".local" / "state" / "omarchy" / "agents" / "usage"
+HERDR_SETTINGS_FILE = Path.home() / ".config" / "herdr-app" / "settings.json"
+OBSIDIAN_CONFIG_FILE = Path.home() / ".config" / "obsidian" / "obsidian.json"
+CODEX_CONFIG_FILE = Path.home() / ".codex" / "config.toml"
+GRAPHIFY_GLOBAL_PATH = (
+    Path(os.environ["HERD_GLOBAL_GRAPH_PATH"]).expanduser()
+    if os.environ.get("HERD_GLOBAL_GRAPH_PATH")
+    else Path.home() / ".graphify" / "global-graph.json"
+)
+SYSTEMD_USER_DIR = Path.home() / ".config" / "systemd" / "user"
+
+DEFAULT_POLICY: dict[str, Any] = {
+    "agy_5h_soft_cap": 80,
+    "agy_5h_hard_cap": 92,
+    "agy_weekly_soft_cap": 85,
+    "agy_weekly_hard_cap": 95,
+    "codex_soft_cap": 80,
+    "codex_hard_cap": 92,
+    "target_hourly_burn_pct": 19,
+    "default_slice_hours": 2,
+    "rotation_mode": "round-robin",
+    "reviewer_backend": "claude",
+    "agy_unavailable_token_soft_cap": 40_000_000,
+}
+
+ROLE_META: dict[str, dict[str, str]] = {
+    "orchestrator": {
+        "panel": "1",
+        "agent": "neon",
+        "model": "Orchestrator (Neon)",
+        "label": "Neon (Plan + Hydrogen)",
+        "badge": "1 · ORCHESTRATOR",
+    },
+    "architect": {
+        "panel": "2",
+        "agent": "carbon",
+        "model": "Gemini 4 Carbon (High)",
+        "label": "Carbon",
+        "badge": "2 · ARCHITECT",
+    },
+    "executor": {
+        "panel": "3",
+        "agent": "hydrogen",
+        "model": "Gemini 4 Hydrogen",
+        "label": "Hydrogen",
+        "badge": "3 · EXECUTOR",
+    },
+    "reviewer": {
+        "panel": "4",
+        "agent": "claude-reviewer",
+        "model": "Claude Sonnet 5.5 (High)",
+        "label": "Claude Reviewer",
+        "badge": "4 · REVIEWER",
+    },
+}
+
+ROLE_ALIASES: dict[str, str] = {
+    "orchestrator": "orchestrator",
+    "neon": "orchestrator",
+    "panel1": "orchestrator",
+    "1": "orchestrator",
+    "architect": "architect",
+    "carbon": "architect",
+    "argon": "architect",
+    "panel2": "architect",
+    "2": "architect",
+    "executor": "executor",
+    "hydrogen": "executor",
+    "panel3": "executor",
+    "3": "executor",
+    "reviewer": "reviewer",
+    "claude": "reviewer",
+    "sonnet": "reviewer",
+    "opus": "reviewer",
+    "codex": "reviewer",
+    "terra": "reviewer",
+    "panel4": "reviewer",
+    "4": "reviewer",
+}
+
+LOCKS_HEADER = """# Active File & Scope Locks (`.herd/LOCKS.md`)
+
+> Managed atomically by `herd-ctl lock`. Do NOT edit concurrently without locking.
+> Rule: Panel 3 (`executor`) MUST NOT touch any path, directory, or glob overlapping an active `neon-internal` or `architect` lock.
+
+| Owner | Task ID | Paths | Acquired At | Note |
+|---|---|---|---|---|
+"""
+
+HERD_GITIGNORE = """.locks.flock
+*.tmp
+"""
+
+
+class HerdError(RuntimeError):
+    """Domain error carrying an explicit CLI exit code."""
+
+    def __init__(self, message: str, code: int = 1) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def now_utc_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_iso_dt(raw: str | None) -> dt.datetime | None:
+    if not raw:
+        return None
+    try:
+        norm = raw.strip().replace("Z", "+00:00")
+        parsed = dt.datetime.fromisoformat(norm)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def is_home_dir(path: Path) -> bool:
+    return path.resolve() == Path.home().resolve()
+
+
+def run_cmd(
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    check: bool = True,
+    timeout: int | None = 30,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+    if check and proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise HerdError(f"Command failed ({' '.join(args)}): {detail}", code=proc.returncode or 1)
+    return proc
+
+
+def hc_json(args: list[str]) -> Any:
+    proc = run_cmd(["hc", *args, "--json"])
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise HerdError(f"Invalid JSON from hc {' '.join(args)}: {exc}") from exc
+
+
+def herdr_app_ls_safe() -> dict[str, Any] | None:
+    if not shutil.which("herdr-app"):
+        return None
+    try:
+        proc = run_cmd(["herdr-app", "ls"], check=False, timeout=5)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        return json.loads(proc.stdout)
+    except Exception:
+        return None
+
+
+def get_live_terminals() -> list[dict[str, Any]]:
+    listing = hc_json(["ls"])
+    raw_terms = listing if isinstance(listing, list) else listing.get("terminals", [])
+    addrs = [t["address"] for t in raw_terms if isinstance(t, dict) and t.get("state") == "live"]
+    if not addrs:
+        return []
+
+    def fetch(addr: str) -> dict[str, Any]:
+        return hc_json(["get", addr])
+
+    with ThreadPoolExecutor(max_workers=min(8, len(addrs))) as pool:
+        return list(pool.map(fetch, addrs))
+
+
+def build_pane_map(app_state: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Map terminal address -> {pane, space_id, space, tab_id, tab, space_active, tab_active}."""
+    mapping: dict[str, dict[str, Any]] = {}
+    if not app_state:
+        return mapping
+    for sp in app_state.get("spaces", []):
+        for tab in sp.get("tabs", []):
+            for term in tab.get("terminals", []):
+                addr = term.get("terminal")
+                if addr:
+                    mapping[addr] = {
+                        "pane": term.get("pane", ""),
+                        "space_id": sp.get("id", ""),
+                        "space": sp.get("name", ""),
+                        "tab_id": tab.get("id", ""),
+                        "tab": tab.get("name", ""),
+                        "space_active": bool(sp.get("active")),
+                        "tab_active": bool(tab.get("active")),
+                    }
+    return mapping
+
+
+def normalize_role(role_arg: str) -> str:
+    key = role_arg.strip().lower()
+    if key not in ROLE_ALIASES:
+        valid = ", ".join(sorted(ROLE_META.keys()))
+        raise HerdError(
+            f"Unknown role '{role_arg}'. Valid roles: {valid} (aliases: neon, carbon, argon, hydrogen, claude, sonnet, opus, codex, terra).",
+            code=2,
+        )
+    return ROLE_ALIASES[key]
+
+
+def path_matches_cwd(term_cwd_raw: str | None, cwd_hint: Path) -> int:
+    """Return match score (2=exact, 1=nested project match excluding $HOME, 0=none)."""
+    if not term_cwd_raw:
+        return 0
+    try:
+        t_cwd = Path(term_cwd_raw).resolve()
+        hint = cwd_hint.resolve()
+    except OSError:
+        return 0
+    if t_cwd == hint:
+        return 2
+    home = Path.home().resolve()
+    if t_cwd == home or hint == home:
+        return 0
+    if t_cwd.is_relative_to(hint) or hint.is_relative_to(t_cwd):
+        return 1
+    return 0
+
+
+def resolve_role_terminal(
+    role_arg: str,
+    terms: list[dict[str, Any]] | None = None,
+    *,
+    space_hint: str | None = None,
+    cwd_hint: Path | None = None,
+    app_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    role = normalize_role(role_arg)
+    live = terms if terms is not None else get_live_terminals()
+    matches = [t for t in live if t.get("labels", {}).get("herd.role") == role]
+    if not matches:
+        raise HerdError(
+            f"No live terminal labeled with herd.role={role}. "
+            f"Run 'herd-ctl status' or 'herd-ctl label-current --auto' (or 'herd-ctl bootstrap').",
+            code=3,
+        )
+
+    pane_map = build_pane_map(app_state if app_state is not None else herdr_app_ls_safe())
+
+    if space_hint:
+        sh = space_hint.strip().lower()
+        filtered: list[dict[str, Any]] = []
+        for m in matches:
+            lbls = m.get("labels", {})
+            pm = pane_map.get(m["address"], {})
+            where_space = (lbls.get("where") or "").split(" / ")[0].strip().lower()
+            candidates = {
+                (lbls.get("herdr.space") or "").lower(),
+                (pm.get("space_id") or "").lower(),
+                (pm.get("space") or "").lower(),
+                where_space,
+            }
+            if sh in candidates:
+                filtered.append(m)
+        if not filtered:
+            raise HerdError(f"No live terminal labeled herd.role={role} in space '{space_hint}'.", code=3)
+        matches = filtered
+
+    if len(matches) == 1:
+        return matches[0]
+
+    caller_id = os.environ.get("HC_TERMINAL_ID", "").strip()
+    caller_term = next((t for t in live if t.get("address") == caller_id), None) if caller_id else None
+    caller_tab = (caller_term or {}).get("labels", {}).get("herdr.tab")
+    caller_space = (caller_term or {}).get("labels", {}).get("herdr.space")
+
+    def score(t: dict[str, Any]) -> tuple[int, int, int, int, int, int]:
+        lbls = t.get("labels", {})
+        pm = pane_map.get(t["address"], {})
+        same_tab = 1 if (caller_tab and lbls.get("herdr.tab") == caller_tab) else 0
+        same_space = 1 if (caller_space and lbls.get("herdr.space") == caller_space) else 0
+        t_cwd = ((t.get("foreground") or {}).get("cwd")) or t.get("cwd")
+        cwd_score = path_matches_cwd(t_cwd, cwd_hint) if cwd_hint else 0
+        tab_act = 1 if pm.get("tab_active") else 0
+        space_act = 1 if pm.get("space_active") else 0
+        idle_pref = 1 if ((t.get("status") or {}).get("state") == "idle") else 0
+        return (same_tab, same_space, cwd_score, tab_act, space_act, idle_pref)
+
+    return max(matches, key=score)
+
+
+def caller_identity(terms: list[dict[str, Any]] | None = None) -> tuple[str, str]:
+    env_id = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if env_id:
+        live = terms if terms is not None else get_live_terminals()
+        for t in live:
+            if t.get("address") == env_id:
+                role = t.get("labels", {}).get("herd.role") or "caller"
+                return env_id, role
+        return env_id, "caller"
+    try:
+        orch = resolve_role_terminal("orchestrator", terms)
+        return orch["address"], "orchestrator"
+    except HerdError:
+        return "orchestrator", "orchestrator"
+
+
+def find_herd_root(cwd: Path) -> Path:
+    return cwd.resolve() / ".herd"
+
+
+# --- Lock management & path overlap detection ---
+
+def normalize_path_spec(raw: str, root: Path) -> str:
+    val = raw.strip().replace("\\", "/")
+    if not val:
+        return "."
+    p = Path(val)
+    if p.is_absolute():
+        try:
+            val = str(p.resolve().relative_to(root.resolve())).replace("\\", "/")
+        except ValueError:
+            val = str(p.resolve()).replace("\\", "/")
+    while val.startswith("./"):
+        val = val[2:]
+    val = posixpath.normpath(val) if not any(c in val for c in "*?[") else val.rstrip("/")
+    return val or "."
+
+
+def has_glob(spec: str) -> bool:
+    return any(ch in spec for ch in ("*", "?", "["))
+
+
+def glob_to_regex(pattern: str) -> re.Pattern[str]:
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern[i : i + 3] == "**/":
+            parts.append("(?:.*/)?")
+            i += 3
+        elif pattern[i : i + 2] == "**":
+            parts.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(pattern[i]))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def non_glob_prefix(spec: str) -> str:
+    segs = [s for s in spec.split("/") if s and s != "."]
+    out: list[str] = []
+    for seg in segs:
+        if has_glob(seg):
+            break
+        out.append(seg)
+    return "/".join(out) if out else "."
+
+
+def specs_overlap(raw_a: str, raw_b: str, root: Path) -> bool:
+    a = normalize_path_spec(raw_a, root)
+    b = normalize_path_spec(raw_b, root)
+    if a == b:
+        return True
+    if a in (".", "*", "**") or b in (".", "*", "**"):
+        return True
+
+    ga = has_glob(a)
+    gb = has_glob(b)
+
+    if not ga and not gb:
+        pa = [] if a == "." else a.split("/")
+        pb = [] if b == "." else b.split("/")
+        return pa == pb[: len(pa)] or pb == pa[: len(pb)]
+
+    if ga and not gb:
+        if glob_to_regex(a).match(b) or glob_to_regex(a).match(f"{b}/__probe__"):
+            return True
+        pref_a = non_glob_prefix(a)
+        if pref_a == ".":
+            return b == "."
+        pa = pref_a.split("/")
+        pb = [] if b == "." else b.split("/")
+        return pb == pa[: len(pb)]
+
+    if gb and not ga:
+        return specs_overlap(b, a, root)
+
+    pref_a = non_glob_prefix(a)
+    pref_b = non_glob_prefix(b)
+    if pref_a == "." or pref_b == ".":
+        return True
+    return specs_overlap(pref_a, pref_b, root)
+
+
+def parse_locks_md(locks_path: Path) -> list[dict[str, str]]:
+    if not locks_path.exists():
+        return []
+    rows: list[dict[str, str]] = []
+    for line in locks_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [c.strip().replace("\\|", "|") for c in stripped.strip("|").split("|")]
+        if len(cells) < 4:
+            continue
+        if cells[0].lower() == "owner" or set(cells[0]) <= {"-", ":"}:
+            continue
+        rows.append(
+            {
+                "owner": cells[0],
+                "task_id": cells[1],
+                "paths": cells[2],
+                "acquired_at": cells[3],
+                "note": cells[4] if len(cells) > 4 else "",
+            }
+        )
+    return rows
+
+
+def write_locks_md(locks_path: Path, rows: list[dict[str, str]]) -> None:
+    def esc(val: str) -> str:
+        return val.replace("|", "\\|").replace("\n", " ").strip()
+
+    lines = [LOCKS_HEADER.rstrip("\n")]
+    for r in rows:
+        lines.append(
+            f"| {esc(r['owner'])} | {esc(r['task_id'])} | {esc(r['paths'])} | {esc(r['acquired_at'])} | {esc(r.get('note', ''))} |"
+        )
+    content = "\n".join(lines) + "\n"
+    tmp = locks_path.with_suffix(".md.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(locks_path)
+
+
+@contextlib.contextmanager
+def herd_flock(herd_dir: Path):
+    herd_dir.mkdir(parents=True, exist_ok=True)
+    flock_path = herd_dir / ".locks.flock"
+    with flock_path.open("w", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def find_lock_conflicts(
+    rows: list[dict[str, str]],
+    owner: str,
+    files: list[str],
+    root: Path,
+) -> list[tuple[dict[str, str], str, str]]:
+    conflicts: list[tuple[dict[str, str], str, str]] = []
+    for row in rows:
+        if row["owner"] == owner:
+            continue
+        held_paths = [p.strip() for p in row["paths"].split(",") if p.strip()]
+        for cand in files:
+            for held in held_paths:
+                if specs_overlap(cand, held, root):
+                    conflicts.append((row, cand, held))
+    return conflicts
+
+
+# --- Git & GitHub Helpers ---
+
+def git_is_repo(cwd: Path) -> bool:
+    p = run_cmd(["git", "-C", str(cwd), "rev-parse", "--is-inside-work-tree"], check=False)
+    return p.returncode == 0 and p.stdout.strip() == "true"
+
+
+def git_repo_top(cwd: Path) -> Path:
+    if is_home_dir(cwd):
+        raise HerdError("Refusing Git operation directly in $HOME.", code=2)
+    p = run_cmd(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], check=False)
+    if p.returncode != 0 or not p.stdout.strip():
+        raise HerdError(f"{cwd} is not inside a Git repository. Run 'herd-ctl init {cwd}' first.", code=2)
+    top = Path(p.stdout.strip()).resolve()
+    if is_home_dir(top):
+        raise HerdError("Refusing Git operation against $HOME repository.", code=2)
+    return top
+
+
+def git_dirty_paths(repo_top: Path, scope_paths: list[str]) -> list[str]:
+    cmd = ["git", "-C", str(repo_top), "status", "--porcelain", "-z", "--untracked-files=all"]
+    if scope_paths:
+        cmd.extend(["--", *scope_paths])
+    proc = subprocess.run(cmd, text=False, capture_output=True)
+    if proc.returncode != 0:
+        raise HerdError(f"git status failed: {proc.stderr.decode('utf-8', 'replace')}", code=1)
+    tokens = proc.stdout.split(b"\x00")
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        if not entry:
+            i += 1
+            continue
+        if len(entry) >= 4:
+            status = entry[:2].decode("ascii", "replace")
+            path_str = entry[3:].decode("utf-8", "replace")
+            out.append(path_str)
+            if status[0] in ("R", "C") or status[1] in ("R", "C"):
+                i += 1  # skip old path token
+        i += 1
+    return out
+
+
+def sanitize_herd_doc_text(text: str, cwd: Path) -> str:
+    """Replace exact repo/HOME paths with boundary awareness so committed .herd/*.md stay portable."""
+    cwd_str = str(cwd.resolve())
+    home_str = str(Path.home().resolve())
+    out = text
+    if cwd_str and cwd_str != "/":
+        out = out.replace(cwd_str + "/", "")
+        out = re.sub(rf"{re.escape(cwd_str)}(?=$|[\s`\"'),;:])", ".", out)
+    if home_str and home_str != "/":
+        out = out.replace(home_str + "/", "$HOME/")
+        out = re.sub(rf"{re.escape(home_str)}(?=$|[\s`\"'),;:])", "$HOME", out)
+    return out
+
+
+def redact_repo_path(target: Path | str, cwd: Path) -> str:
+    """Format a path inside cwd as '.' or relative POSIX path, and mask $HOME otherwise."""
+    raw = str(target)
+    if raw == "(none provided)" or raw.startswith("("):
+        return raw
+    try:
+        resolved_cwd = cwd.resolve()
+        resolved_t = Path(raw).resolve()
+        if resolved_t == resolved_cwd:
+            return "."
+        return resolved_t.relative_to(resolved_cwd).as_posix()
+    except (ValueError, OSError):
+        return sanitize_herd_doc_text(raw, cwd)
+
+
+def init_project(root: Path, *, no_git: bool = False) -> Path:
+    root = root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    herd_dir = find_herd_root(root)
+    for sub in ("arch", "tasks", "reviews", "intake"):
+        (herd_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    git_note = "kept existing git repo"
+    if is_home_dir(root):
+        git_note = "skipped auto git-init in $HOME (safety guard)"
+    elif not no_git and not git_is_repo(root):
+        run_cmd(["git", "-C", str(root), "init", "-b", "main"])
+        git_note = "initialized git repository (branch: main)"
+
+    gitignore = herd_dir / ".gitignore"
+    if not gitignore.exists():
+        gitignore.write_text(HERD_GITIGNORE, encoding="utf-8")
+
+    created: list[str] = []
+    skipped: list[str] = []
+    for fname in ("BRIEF.md", "PLAN.md", "STATE.md", "LOCKS.md", "MEMORY.md"):
+        dest = herd_dir / fname
+        if dest.exists():
+            skipped.append(fname)
+            continue
+        src = SKILL_TEMPLATES_DIR / fname
+        if src.exists():
+            text = src.read_text(encoding="utf-8")
+            text = text.replace("<path>", redact_repo_path(root, root)).replace("<timestamp>", now_iso())
+            dest.write_text(text, encoding="utf-8")
+        elif fname == "LOCKS.md":
+            dest.write_text(LOCKS_HEADER, encoding="utf-8")
+        else:
+            dest.write_text(f"# {fname}\n", encoding="utf-8")
+        created.append(fname)
+
+    print(f"Initialized {herd_dir} ({git_note})")
+    if created:
+        print(f"  Created: {', '.join(created)}")
+    if skipped:
+        print(f"  Kept existing: {', '.join(skipped)}")
+    return herd_dir
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    init_project(Path(args.dir).resolve(), no_git=args.no_git)
+    return 0
+
+
+def infer_git_record_agent(role: str, explicit_agent: str | None, repo_top: Path) -> str:
+    if explicit_agent and explicit_agent.strip():
+        return explicit_agent.strip().splitlines()[0].strip()
+    tid = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if tid and shutil.which("hc"):
+        proc = run_cmd(["hc", "get", tid, "--json"], check=False, timeout=3)
+        if proc.returncode == 0 and proc.stdout.strip():
+            try:
+                data = json.loads(proc.stdout)
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                term_cwd_raw = str(
+                    data.get("cwd") or (data.get("foreground") or {}).get("cwd") or ""
+                ).strip()
+                in_target_repo = False
+                if term_cwd_raw:
+                    try:
+                        resolved_term = Path(term_cwd_raw).resolve()
+                        resolved_top = repo_top.resolve()
+                        in_target_repo = (
+                            resolved_term == resolved_top or resolved_top in resolved_term.parents
+                        )
+                    except Exception:
+                        in_target_repo = False
+                if in_target_repo:
+                    tmpl = str(data.get("template") or "").strip()
+                    labels = data.get("labels") or {}
+                    lbl_role = str(labels.get("herd.role") or "").strip()
+                    lbl_agent = str(labels.get("herd.agent") or "").strip()
+                    if role == "reviewer" and tmpl.startswith(
+                        ("gemini-reviewer", "claude-reviewer", "codex-reviewer")
+                    ):
+                        return tmpl
+                    if role == "architect" and tmpl in ("carbon-architect", "argon-architect"):
+                        return "carbon"
+                    if lbl_role == role and lbl_agent:
+                        return lbl_agent
+    return ROLE_META[role]["agent"]
+
+
+def cmd_git_record(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).resolve()
+    if is_home_dir(cwd):
+        raise HerdError("Refusing git-record directly in $HOME.", code=2)
+    repo_top = git_repo_top(cwd)
+    role = normalize_role(args.role)
+    agent = infer_git_record_agent(role, getattr(args, "agent", None), repo_top)
+
+    rel_cwd = cwd.relative_to(repo_top)
+    herd_rel_prefix = (".herd" if rel_cwd == Path(".") else (rel_cwd / ".herd").as_posix()).rstrip("/")
+
+    files_to_stage: list[str] = []
+    if args.files:
+        for raw in args.files.split(","):
+            raw = raw.strip()
+            if not raw:
+                continue
+            p = Path(raw)
+            abs_p = p.resolve() if p.is_absolute() else (cwd / p).resolve()
+            try:
+                repo_rel = abs_p.relative_to(repo_top).as_posix()
+            except ValueError as exc:
+                raise HerdError(f"Path '{raw}' is outside repository {repo_top}.", code=2) from exc
+            files_to_stage.append(repo_rel)
+    else:
+        if role == "reviewer":
+            files_to_stage = git_dirty_paths(repo_top, [f"{herd_rel_prefix}/reviews", f"{herd_rel_prefix}/MEMORY.md"])
+        elif role == "architect":
+            files_to_stage = git_dirty_paths(repo_top, [f"{herd_rel_prefix}/arch", f"{herd_rel_prefix}/MEMORY.md"])
+        elif args.herd_only:
+            files_to_stage = git_dirty_paths(
+                repo_top,
+                [
+                    f"{herd_rel_prefix}/BRIEF.md",
+                    f"{herd_rel_prefix}/PLAN.md",
+                    f"{herd_rel_prefix}/STATE.md",
+                    f"{herd_rel_prefix}/MEMORY.md",
+                    f"{herd_rel_prefix}/tasks",
+                    f"{herd_rel_prefix}/intake",
+                ],
+            )
+        else:
+            raise HerdError(
+                f"Role '{role}' requires explicit --files <p1,p2,...> (or --herd-only for .herd/ metadata).",
+                code=2,
+            )
+
+    if role == "reviewer":
+        allowed_rev_prefix = f"{herd_rel_prefix}/reviews/"
+        allowed_mem = f"{herd_rel_prefix}/MEMORY.md"
+        for fpath in files_to_stage:
+            if not (fpath.startswith(allowed_rev_prefix) or fpath == allowed_mem):
+                raise HerdError(
+                    f"Reviewer role cannot stage/commit application code or non-review files: '{fpath}'. "
+                    f"Allowed only: {allowed_rev_prefix}* and {allowed_mem}.",
+                    code=2,
+                )
+
+    if not files_to_stage:
+        print("Nothing to commit.")
+        return 0
+
+    run_cmd(["git", "-C", str(repo_top), "add", "--", *files_to_stage])
+    cached_check = run_cmd(["git", "-C", str(repo_top), "diff", "--cached", "--quiet"], check=False)
+    if cached_check.returncode == 0:
+        print("Nothing to commit.")
+        return 0
+
+    subject = f"herd({role}): {args.summary.strip()}"
+    trailers = (
+        f"Herd-Role: {role}\n"
+        f"Herd-Agent: {agent}\n"
+        f"Herd-Task: {args.task or '-'}\n"
+        f"Herd-Verdict: {args.verdict or '-'}"
+    )
+    run_cmd(["git", "-C", str(repo_top), "commit", "-m", subject, "-m", trailers])
+    sha = run_cmd(["git", "-C", str(repo_top), "rev-parse", "--short", "HEAD"]).stdout.strip()
+    print(f"Committed {sha}: {subject}")
+    if not getattr(args, "no_memory_sync", False):
+        try:
+            memory_sync_project(repo_top, with_graph=False, quiet=True)
+        except Exception as exc:
+            print(f"Warning: Obsidian memory sync skipped: {exc}", file=sys.stderr)
+    return 0
+
+
+def cmd_git_history(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).resolve()
+    repo_top = git_repo_top(cwd)
+    has_commits = run_cmd(["git", "-C", str(repo_top), "rev-parse", "--verify", "HEAD"], check=False)
+    if has_commits.returncode != 0:
+        print("No git commits yet.")
+        return 0
+
+    cmd = [
+        "git",
+        "-C",
+        str(repo_top),
+        "log",
+        f"-n{args.limit}",
+        "--date=short",
+        "--format=%h\t%ad\t%s\t%(trailers:key=Herd-Role,valueonly,separator=/)\t%(trailers:key=Herd-Verdict,valueonly,separator=/)",
+    ]
+    if args.herd_only:
+        cmd.extend(["--", ".herd"])
+    out = run_cmd(cmd).stdout.strip()
+    if not out:
+        print("No matching git commits.")
+        return 0
+    print(f"{'SHA':<9} {'DATE':<11} {'ROLE':<13} {'VERDICT':<20} {'SUBJECT'}")
+    print("-" * 88)
+    for line in out.splitlines():
+        parts = line.split("\t")
+        sha = parts[0] if len(parts) > 0 else "-"
+        date = parts[1] if len(parts) > 1 else "-"
+        subj = parts[2] if len(parts) > 2 else ""
+        role = (parts[3] if len(parts) > 3 else "").strip() or "-"
+        verdict = (parts[4] if len(parts) > 4 else "").strip() or "-"
+        print(f"{sha:<9} {date:<11} {role:<13} {verdict:<20} {subj}")
+    return 0
+
+
+# --- Worktrees ---
+
+def worktrees_root_dir() -> Path:
+    default_root = Path.home() / ".herdr" / "worktrees"
+    if HERDR_SETTINGS_FILE.exists():
+        try:
+            data = json.loads(HERDR_SETTINGS_FILE.read_text(encoding="utf-8"))
+            raw = ((data.get("worktrees") or {}).get("directory") or "").strip()
+            if raw:
+                return Path(os.path.expanduser(raw)).resolve()
+        except Exception:
+            pass
+    return default_root.resolve()
+
+
+def _safe_slug(raw: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw.strip()).strip("-")
+    if cleaned in ("", ".", "..") or all(ch == "." for ch in cleaned):
+        return fallback
+    return cleaned
+
+
+def branch_slug(branch: str) -> str:
+    return _safe_slug(branch, "worktree")
+
+
+def resolve_git_main_repo(cwd: Path) -> tuple[Path, Path, str]:
+    top = git_repo_top(cwd)
+    common_raw = run_cmd(["git", "-C", str(top), "rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.strip()
+    common = Path(common_raw).resolve()
+    main_repo = common.parent if common.name == ".git" else common
+    return top, main_repo, main_repo.name
+
+
+def cmd_worktree(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).resolve()
+    top, main_repo, repo_name = resolve_git_main_repo(cwd)
+
+    if args.wt_action == "list":
+        print(run_cmd(["git", "-C", str(main_repo), "worktree", "list"]).stdout.strip())
+        return 0
+
+    if args.wt_action == "new":
+        branch = args.branch.strip()
+        dest = worktrees_root_dir() / repo_name / branch_slug(branch)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        exists = run_cmd(
+            ["git", "-C", str(main_repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            check=False,
+        ).returncode == 0
+        if exists:
+            run_cmd(["git", "-C", str(top), "worktree", "add", str(dest), branch], timeout=120)
+        else:
+            run_cmd(["git", "-C", str(top), "worktree", "add", "-b", branch, str(dest), args.base], timeout=120)
+        init_project(dest, no_git=False)
+        print(f"Created worktree: {dest} (branch: {branch})")
+        if not args.no_space:
+            space_name = args.space or f"{repo_name}/{branch}"
+            bootstrap_space(
+                folder=dest,
+                space_name=space_name,
+                tab_name="Agents",
+                ultra=args.ultra,
+                reviewer_backend=args.reviewer_backend,
+            )
+        return 0
+
+    if args.wt_action == "remove":
+        target = args.target.strip()
+        wt_porcelain = run_cmd(["git", "-C", str(main_repo), "worktree", "list", "--porcelain"]).stdout
+        chosen_path: str | None = None
+        for block in wt_porcelain.split("\n\n"):
+            lines = block.splitlines()
+            wt_path = next((l[9:] for l in lines if l.startswith("worktree ")), None)
+            wt_branch = next((l[7:].removeprefix("refs/heads/") for l in lines if l.startswith("branch ")), None)
+            if wt_path and (wt_path == target or wt_branch == target or Path(wt_path).name == branch_slug(target)):
+                chosen_path = wt_path
+                break
+        if not chosen_path:
+            raise HerdError(f"Worktree '{target}' not found in {main_repo}.", code=3)
+        cmd = ["git", "-C", str(main_repo), "worktree", "remove"]
+        if args.force:
+            cmd.append("--force")
+        cmd.append(chosen_path)
+        run_cmd(cmd, timeout=120)
+        print(f"Removed worktree: {chosen_path}")
+        return 0
+
+    raise HerdError(f"Unknown worktree action: {args.wt_action}", code=2)
+
+
+# --- GitHub (gh) PRs & Issues ---
+
+def latest_md_file(directory: Path, pattern: str) -> Path | None:
+    if not directory.is_dir():
+        return None
+    matches = sorted(directory.glob(pattern))
+    return matches[-1] if matches else None
+
+
+def append_state_link(cwd: Path, heading: str, line: str) -> None:
+    state_file = find_herd_root(cwd) / "STATE.md"
+    if not state_file.exists():
+        return
+    text = state_file.read_text(encoding="utf-8")
+    if line in text:
+        return
+    section = f"## {heading}"
+    if section in text:
+        text = text.rstrip() + f"\n- {line}\n"
+    else:
+        text = text.rstrip() + f"\n\n{section}\n- {line}\n"
+    state_file.write_text(text, encoding="utf-8")
+
+
+def compose_pr_body(cwd: Path, base: str | None) -> str:
+    herd_dir = find_herd_root(cwd)
+    parts: list[str] = []
+    brief = herd_dir / "BRIEF.md"
+    if brief.exists():
+        parts.append("## Brief Summary\n" + "\n".join(brief.read_text(encoding="utf-8").splitlines()[:25]))
+
+    arch_rep = latest_md_file(herd_dir / "arch", "PLAN-REVIEW-*.md") or latest_md_file(herd_dir / "arch", "ADR-*.md")
+    if arch_rep:
+        parts.append(f"## Panel 2 Architect Report (`{arch_rep.name}`)\n" + "\n".join(arch_rep.read_text(encoding="utf-8").splitlines()[:40]))
+
+    rev_rep = latest_md_file(herd_dir / "reviews", "REV-*.md")
+    if rev_rep:
+        parts.append(f"## Panel 4 Independent Review (`{rev_rep.name}`)\n" + "\n".join(rev_rep.read_text(encoding="utf-8").splitlines()[:60]))
+
+    ref_range = f"{base}..HEAD" if base else "HEAD"
+    log_p = run_cmd(["git", "-C", str(cwd), "log", ref_range, "-n15", "--oneline"], check=False)
+    if log_p.returncode == 0 and log_p.stdout.strip():
+        parts.append("## Commits\n```text\n" + log_p.stdout.strip() + "\n```")
+
+    return "\n\n".join(parts) or "Automated Herd PR."
+
+
+def cmd_pr(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).resolve()
+    if not shutil.which("gh"):
+        raise HerdError("'gh' CLI not found in PATH.", code=1)
+    repo_top = git_repo_top(cwd)
+
+    if args.pr_action == "create":
+        remote = run_cmd(["git", "-C", str(repo_top), "remote", "get-url", "origin"], check=False)
+        if remote.returncode != 0:
+            raise HerdError(f"Repository {repo_top} has no 'origin' remote configured.", code=2)
+        cmd = ["gh", "pr", "create"]
+        if args.title:
+            cmd.extend(["--title", args.title])
+        if args.base:
+            cmd.extend(["--base", args.base])
+        if args.draft:
+            cmd.append("--draft")
+        if args.body_file:
+            cmd.extend(["--body-file", str(Path(args.body_file).resolve())])
+        else:
+            cmd.extend(["--body", compose_pr_body(repo_top, args.base)])
+        proc = run_cmd(cmd, cwd=repo_top, timeout=60)
+        url = proc.stdout.strip()
+        print(url)
+        if url:
+            append_state_link(repo_top, "GitHub Links", f"PR: {url} ({now_iso()})")
+        return 0
+
+    if args.pr_action == "comment":
+        cmd = ["gh", "pr", "comment"]
+        if args.pr:
+            cmd.append(args.pr)
+        if args.body_file:
+            cmd.extend(["--body-file", str(Path(args.body_file).resolve())])
+        elif args.body:
+            cmd.extend(["--body", args.body])
+        else:
+            raise HerdError("Provide --body or --body-file.", code=2)
+        proc = run_cmd(cmd, cwd=repo_top, timeout=60)
+        if proc.stdout.strip():
+            print(proc.stdout.strip())
+        return 0
+
+    raise HerdError(f"Unknown pr action: {args.pr_action}", code=2)
+
+
+def cmd_issue(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).resolve()
+    if not shutil.which("gh"):
+        raise HerdError("'gh' CLI not found in PATH.", code=1)
+    repo_top = git_repo_top(cwd)
+
+    if args.issue_action == "create":
+        cmd = ["gh", "issue", "create", "--title", args.title]
+        if args.body_file:
+            cmd.extend(["--body-file", str(Path(args.body_file).resolve())])
+        else:
+            cmd.extend(["--body", args.body or f"Created via `herd-ctl issue create` at {now_iso()}."])
+        if args.label:
+            for lbl in args.label.split(","):
+                if lbl.strip():
+                    cmd.extend(["--label", lbl.strip()])
+        proc = run_cmd(cmd, cwd=repo_top, timeout=60)
+        url = proc.stdout.strip()
+        print(url)
+        if url:
+            append_state_link(repo_top, "GitHub Links", f"Issue ({args.title}): {url}")
+        return 0
+
+    if args.issue_action == "ls":
+        proc = run_cmd(["gh", "issue", "list", "--limit", str(args.limit)], cwd=repo_top, timeout=30)
+        print(proc.stdout.strip() or "No issues.")
+        return 0
+
+    raise HerdError(f"Unknown issue action: {args.issue_action}", code=2)
+
+
+# --- Scheduler Config & Live Usage Monitoring ---
+
+def scheduler_flock_path(cfg_path: Path) -> Path:
+    return cfg_path.parent / f".{cfg_path.name}.flock"
+
+
+@contextlib.contextmanager
+def scheduler_lock(cfg_path: Path):
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    fl = scheduler_flock_path(cfg_path)
+    with fl.open("w", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def load_scheduler_config(cfg_path: Path) -> dict[str, Any]:
+    if not cfg_path.exists():
+        return {
+            "policy": dict(DEFAULT_POLICY),
+            "cursor": 0,
+            "projects": [],
+            "tasks": [],
+            "history": [],
+        }
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    policy = dict(DEFAULT_POLICY)
+    policy.update(data.get("policy") or {})
+    data["policy"] = policy
+    data.setdefault("cursor", 0)
+    data.setdefault("projects", [])
+    data.setdefault("tasks", [])
+    data.setdefault("history", [])
+    return data
+
+
+def save_scheduler_config(cfg_path: Path, data: dict[str, Any]) -> None:
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(cfg_path)
+
+
+def read_usage_record(agent_id: str) -> dict[str, Any] | None:
+    path = USAGE_STATE_DIR / f"{agent_id}.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def parse_limit_entry(lim: dict[str, Any], window_hours: float | None = None) -> dict[str, Any]:
+    raw_pct = float(lim.get("percent") or 0.0)
+    used_pct = round(max(0.0, min(100.0, raw_pct * 100.0)), 2)
+    remaining_pct = round(max(0.0, 100.0 - used_pct), 2)
+    resets_at = str(lim.get("resetsAt") or "").strip()
+    reset_dt = parse_iso_dt(resets_at)
+    now = dt.datetime.now(dt.timezone.utc)
+    mins_left: int | None = None
+    elapsed_frac: float | None = None
+    if reset_dt is not None:
+        secs_left = max(0.0, (reset_dt - now).total_seconds())
+        mins_left = int(round(secs_left / 60.0))
+        if window_hours:
+            win_secs = window_hours * 3600.0
+            elapsed_frac = max(0.0, min(1.0, 1.0 - (secs_left / win_secs)))
+    unavailable = (not resets_at) and (elapsed_frac is None) and used_pct == 0.0
+    return {
+        "label": lim.get("label") or lim.get("title") or "",
+        "telemetry_status": "unavailable" if unavailable else "live",
+        "used_pct": None if unavailable else used_pct,
+        "remaining_pct": None if unavailable else remaining_pct,
+        "resets_at": resets_at,
+        "minutes_to_reset": mins_left,
+        "elapsed_fraction": round(elapsed_frac, 3) if elapsed_frac is not None else None,
+    }
+
+
+def _match_agy_limit(limits: list[dict[str, Any]], *, exact_labels: set[str], exact_titles: set[str], fallback_re: str) -> dict[str, Any] | None:
+    for l in limits:
+        lbl = str(l.get("label") or "").strip().lower()
+        ttl = str(l.get("title") or "").strip().lower()
+        if lbl in exact_labels or ttl in exact_titles:
+            return l
+    return next(
+        (
+            l
+            for l in limits
+            if re.search(fallback_re, f"{l.get('label') or ''} {l.get('title') or ''}", re.I)
+        ),
+        None,
+    )
+
+
+def collect_usage_snapshot(*, refresh: bool = False, policy: dict[str, Any] | None = None) -> dict[str, Any]:
+    pol = dict(DEFAULT_POLICY)
+    if policy:
+        pol.update(policy)
+
+    refresh_warning: str | None = None
+    if refresh:
+        updater = shutil.which("omarchy-agent-usage-update") or "/usr/share/omarchy/bin/omarchy-agent-usage-update"
+        if Path(updater).exists():
+            proc = run_cmd([updater, "--limits-only", "agy", "codex"], check=False, timeout=25)
+            if proc.returncode != 0:
+                refresh_warning = proc.stderr.strip() or f"usage refresh exited {proc.returncode}"
+
+    agy_raw = read_usage_record("agy") or {}
+    codex_raw = read_usage_record("codex") or {}
+
+    agy_limits = agy_raw.get("limits") or []
+    agy_5h_raw = _match_agy_limit(
+        agy_limits,
+        exact_labels={"session (5-hour)", "5-hour", "5h session"},
+        exact_titles={"session"},
+        fallback_re=r"\b5h\b|5-hour|session",
+    )
+    agy_wk_raw = _match_agy_limit(
+        agy_limits,
+        exact_labels={"weekly (7-day)", "7-day", "weekly"},
+        exact_titles={"weekly"},
+        fallback_re=r"\b7d\b|7-day|weekly",
+    )
+
+    agy_5h = parse_limit_entry(agy_5h_raw, window_hours=5.0) if agy_5h_raw else None
+    agy_wk = parse_limit_entry(agy_wk_raw, window_hours=168.0) if agy_wk_raw else None
+
+    codex_limits = codex_raw.get("limits") or []
+    codex_primary = parse_limit_entry(codex_limits[0]) if codex_limits else None
+
+    agy_5h_used = agy_5h["used_pct"] if (agy_5h and agy_5h["used_pct"] is not None) else 0.0
+    agy_wk_used = agy_wk["used_pct"] if (agy_wk and agy_wk["used_pct"] is not None) else 0.0
+    codex_used = codex_primary["used_pct"] if (codex_primary and codex_primary["used_pct"] is not None) else 0.0
+
+    agy_unavailable = (not agy_5h) or (agy_5h.get("telemetry_status") == "unavailable")
+    agy_status = "unavailable" if agy_unavailable else "live"
+
+    # Linear 5h burn check: flag PACE if burning > 20 percentage points faster than linear clock.
+    expected_linear_pct: float | None = None
+    burn_delta_pct: float | None = None
+    if agy_5h and not agy_unavailable and agy_5h["elapsed_fraction"] is not None:
+        expected_linear_pct = round(agy_5h["elapsed_fraction"] * 100.0, 2)
+        burn_delta_pct = round(agy_5h_used - expected_linear_pct, 2)
+
+    reviewer_backend = str(pol.get("reviewer_backend") or "claude").strip().lower()
+    codex_active = reviewer_backend == "codex"
+    reasons: list[str] = []
+    notes: list[str] = []
+    pacing = "GREEN"
+    if (
+        agy_5h_used >= pol["agy_5h_hard_cap"]
+        or agy_wk_used >= pol["agy_weekly_hard_cap"]
+        or (codex_active and codex_used >= pol["codex_hard_cap"])
+    ):
+        pacing = "HOLD_UNTIL_RESET"
+        if agy_5h_used >= pol["agy_5h_hard_cap"]:
+            reasons.append(f"AGY 5h ({agy_5h_used}%) >= hard cap ({pol['agy_5h_hard_cap']}%)")
+        if agy_wk_used >= pol["agy_weekly_hard_cap"]:
+            reasons.append(f"AGY weekly ({agy_wk_used}%) >= hard cap ({pol['agy_weekly_hard_cap']}%)")
+        if codex_active and codex_used >= pol["codex_hard_cap"]:
+            reasons.append(f"Codex ({codex_used}%) >= hard cap ({pol['codex_hard_cap']}%)")
+    elif (
+        agy_5h_used >= pol["agy_5h_soft_cap"]
+        or agy_wk_used >= pol["agy_weekly_soft_cap"]
+        or (codex_active and codex_used >= pol["codex_soft_cap"])
+        or (
+            agy_5h
+            and not agy_unavailable
+            and (agy_5h["elapsed_fraction"] or 0.0) >= 0.05
+            and (burn_delta_pct or 0.0) > 20.0
+        )
+    ):
+        pacing = "PACE"
+        if agy_5h_used >= pol["agy_5h_soft_cap"]:
+            reasons.append(f"AGY 5h ({agy_5h_used}%) >= soft cap ({pol['agy_5h_soft_cap']}%)")
+        if agy_wk_used >= pol["agy_weekly_soft_cap"]:
+            reasons.append(f"AGY weekly ({agy_wk_used}%) >= soft cap ({pol['agy_weekly_soft_cap']}%)")
+        if codex_active and codex_used >= pol["codex_soft_cap"]:
+            reasons.append(f"Codex ({codex_used}%) >= soft cap ({pol['codex_soft_cap']}%)")
+        if burn_delta_pct is not None and burn_delta_pct > 20.0 and (agy_5h and (agy_5h["elapsed_fraction"] or 0.0) >= 0.05):
+            reasons.append(f"AGY 5h burn {burn_delta_pct:+.1f}% ahead of linear 5h pace ({expected_linear_pct}%)")
+
+    if agy_unavailable:
+        today_tokens = int(agy_raw.get("todayTotalTokens") or 0)
+        tok_cap = int(pol.get("agy_unavailable_token_soft_cap") or 40_000_000)
+        notes.append(
+            f"AGY quota telemetry unavailable (empty resetsAt; linear burn inactive; {today_tokens:,} local tokens today)"
+        )
+        if today_tokens >= tok_cap and pacing == "GREEN":
+            pacing = "PACE"
+            reasons.append(
+                f"AGY telemetry unavailable and local spend ({today_tokens:,} tokens) >= fallback soft cap ({tok_cap:,})"
+            )
+        elif pacing == "GREEN" and reviewer_backend != "codex":
+            pacing = "TELEMETRY_UNAVAILABLE"
+
+    if not codex_active and codex_used >= pol["codex_soft_cap"]:
+        notes.append(f"Codex at {codex_used}% (inactive; reviewer_backend={reviewer_backend})")
+
+    return {
+        "checked_at": now_utc_iso(),
+        "refresh_warning": refresh_warning,
+        "pacing": pacing,
+        "reasons": reasons,
+        "notes": notes,
+        "policy": pol,
+        "agy": {
+            "tier": agy_raw.get("tierLabel") or "-",
+            "telemetry_status": agy_status,
+            "updated_at": agy_raw.get("updatedAt"),
+            "session_5h": agy_5h,
+            "weekly_7d": agy_wk,
+            "expected_linear_5h_pct": expected_linear_pct,
+            "burn_delta_5h_pct": burn_delta_pct,
+            "today_prompts": agy_raw.get("todayPrompts", 0),
+            "today_tokens": agy_raw.get("todayTotalTokens", 0),
+            "today_tokens_by_model": agy_raw.get("todayTokensByModel") or {},
+        },
+        "codex": {
+            "tier": codex_raw.get("tierLabel") or "-",
+            "updated_at": codex_raw.get("updatedAt"),
+            "primary_window": codex_primary,
+            "today_prompts": codex_raw.get("todayPrompts", 0),
+            "today_tokens": codex_raw.get("todayTotalTokens", 0),
+        },
+    }
+
+
+def fmt_mins(mins: int | None) -> str:
+    if mins is None:
+        return "-"
+    h, m = divmod(mins, 60)
+    return f"{h}h{m:02d}m" if h else f"{m}m"
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    cfg = load_scheduler_config(Path(args.config))
+    snap = collect_usage_snapshot(refresh=args.refresh, policy=cfg["policy"])
+    if args.json:
+        print(json.dumps(snap, indent=2))
+        return 0
+
+    if snap["refresh_warning"]:
+        print(f"Warning: {snap['refresh_warning']}", file=sys.stderr)
+
+    agy = snap["agy"]
+    cdx = snap["codex"]
+    s5 = agy["session_5h"]
+    wk = agy["weekly_7d"]
+    cp = cdx["primary_window"]
+
+    print(f"Herd Usage & Pacing | Verdict: {snap['pacing']} | Reviewer Backend: {snap['policy'].get('reviewer_backend', 'claude')}")
+    if snap["reasons"]:
+        print(f"  Reasons: {'; '.join(snap['reasons'])}")
+    if snap.get("notes"):
+        print(f"  Notes: {'; '.join(snap['notes'])}")
+    print("-" * 80)
+    if s5 and s5["used_pct"] is not None:
+        print(
+            f"  AGY ({agy['tier']}) 5h Session : {s5['used_pct']:>5.1f}% used ({s5['remaining_pct']:.1f}% left) | resets in {fmt_mins(s5['minutes_to_reset'])}"
+            + (f" | linear expected {agy['expected_linear_5h_pct']:.1f}%" if agy["expected_linear_5h_pct"] is not None else "")
+        )
+    elif s5:
+        print(f"  AGY ({agy['tier']}) 5h Session : n/a (telemetry unavailable - empty resetsAt)")
+    else:
+        print(f"  AGY ({agy['tier']}) 5h Session : n/a (unavailable)")
+    if wk and wk["used_pct"] is not None:
+        print(f"  AGY ({agy['tier']}) 7d Weekly  : {wk['used_pct']:>5.1f}% used ({wk['remaining_pct']:.1f}% left) | resets in {fmt_mins(wk['minutes_to_reset'])}")
+    elif wk:
+        print(f"  AGY ({agy['tier']}) 7d Weekly  : n/a (telemetry unavailable - empty resetsAt)")
+    print(f"  AGY Today               : {agy['today_prompts']} prompts | {agy['today_tokens']:,} tokens")
+    if cp and cp["used_pct"] is not None:
+        print(f"  Codex ({cdx['tier']}) {cp['label']:<11}: {cp['used_pct']:>5.1f}% used ({cp['remaining_pct']:.1f}% left) | resets in {fmt_mins(cp['minutes_to_reset'])}")
+    else:
+        print(f"  Codex ({cdx['tier']})            : n/a (unavailable)")
+    print(f"  Codex Today             : {cdx['today_prompts']} prompts | {cdx['today_tokens']:,} tokens")
+    print("-" * 80)
+    return 0
+
+
+# --- Multi-Project Round-Robin Queue & Scheduler ---
+
+def next_queue_task_id(tasks: list[dict[str, Any]]) -> str:
+    max_num = 0
+    for t in tasks:
+        m = re.match(r"^Q-(\d+)$", str(t.get("id") or ""))
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    return f"Q-{max_num + 1:03d}"
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config)
+
+    if args.queue_action == "project-ls":
+        data = load_scheduler_config(cfg_path)
+        if args.json:
+            print(json.dumps(data["projects"], indent=2))
+            return 0
+        if not data["projects"]:
+            print("No projects registered. Add one with: herd-ctl queue project-add <name> <path>")
+            return 0
+        print(f"{'NAME':<18} {'ENABLED':<8} {'SLICE(h)':<9} {'BUDGET%':<8} {'SPACE':<18} {'PATH'}")
+        print("-" * 88)
+        for p in data["projects"]:
+            print(
+                f"{p['name']:<18} {str(p.get('enabled', True)):<8} {p.get('slice_hours', 2):<9} "
+                f"{p.get('budget_pct', 25):<8} {(p.get('space') or '-'):<18} {p['path']}"
+            )
+        return 0
+
+    if args.queue_action == "project-add":
+        proj_path = str(Path(args.path).resolve())
+        with scheduler_lock(cfg_path):
+            data = load_scheduler_config(cfg_path)
+            existing = next((p for p in data["projects"] if p["name"] == args.name), None)
+            entry = {
+                "name": args.name,
+                "path": proj_path,
+                "slice_hours": args.slice_hours,
+                "budget_pct": args.budget_pct,
+                "space": args.space or args.name,
+                "enabled": True,
+                "last_dispatched_at": existing.get("last_dispatched_at") if existing else None,
+            }
+            if existing:
+                data["projects"] = [entry if p["name"] == args.name else p for p in data["projects"]]
+            else:
+                data["projects"].append(entry)
+            save_scheduler_config(cfg_path, data)
+        print(f"Registered project '{args.name}' -> {proj_path} (slice={args.slice_hours}h, space={entry['space']})")
+        return 0
+
+    if args.queue_action == "project-rm":
+        with scheduler_lock(cfg_path):
+            data = load_scheduler_config(cfg_path)
+            before = len(data["projects"])
+            data["projects"] = [p for p in data["projects"] if p["name"] != args.name]
+            if len(data["projects"]) == before:
+                raise HerdError(f"Project '{args.name}' not found.", code=3)
+            if data["projects"]:
+                data["cursor"] = data["cursor"] % len(data["projects"])
+            else:
+                data["cursor"] = 0
+            save_scheduler_config(cfg_path, data)
+        print(f"Removed project '{args.name}'.")
+        return 0
+
+    if args.queue_action == "project-toggle":
+        enable = True if args.enable else False
+        with scheduler_lock(cfg_path):
+            data = load_scheduler_config(cfg_path)
+            proj = next((p for p in data["projects"] if p["name"] == args.name), None)
+            if not proj:
+                raise HerdError(f"Project '{args.name}' not found.", code=3)
+            proj["enabled"] = enable
+            save_scheduler_config(cfg_path, data)
+        print(f"Project '{args.name}' enabled={enable}.")
+        return 0
+
+    if args.queue_action == "add":
+        role = normalize_role(args.role)
+        with scheduler_lock(cfg_path):
+            data = load_scheduler_config(cfg_path)
+            if not any(p["name"] == args.project for p in data["projects"]):
+                raise HerdError(f"Unknown project '{args.project}'. Register it first with 'herd-ctl queue project-add'.", code=3)
+            tid = next_queue_task_id(data["tasks"])
+            task = {
+                "id": tid,
+                "project": args.project,
+                "role": role,
+                "title": args.title,
+                "prompt": args.prompt,
+                "files": [f.strip() for f in args.files.split(",") if f.strip()] if args.files else [],
+                "priority": args.priority,
+                "ultra": bool(args.ultra),
+                "status": "pending",
+                "created_at": now_utc_iso(),
+                "dispatched_at": None,
+                "completed_at": None,
+                "target_terminal": None,
+            }
+            data["tasks"].append(task)
+            save_scheduler_config(cfg_path, data)
+        print(f"Queued {tid}: [{args.project}] role={role} priority={args.priority} — {args.title}")
+        return 0
+
+    if args.queue_action == "ls":
+        data = load_scheduler_config(cfg_path)
+        tasks = data["tasks"]
+        if args.project:
+            tasks = [t for t in tasks if t["project"] == args.project]
+        if not args.all:
+            tasks = [t for t in tasks if t["status"] in ("pending", "dispatched")]
+        if args.json:
+            print(json.dumps(tasks, indent=2))
+            return 0
+        if not tasks:
+            print("Queue is empty.")
+            return 0
+        print(f"{'ID':<7} {'STATUS':<11} {'PRI':<4} {'PROJECT':<16} {'ROLE':<13} {'TITLE'}")
+        print("-" * 88)
+        for t in tasks:
+            print(f"{t['id']:<7} {t['status']:<11} {t['priority']:<4} {t['project']:<16} {t['role']:<13} {t['title']}")
+        return 0
+
+    if args.queue_action == "done":
+        with scheduler_lock(cfg_path):
+            data = load_scheduler_config(cfg_path)
+            task = next((t for t in data["tasks"] if t["id"] == args.task_id), None)
+            if not task:
+                raise HerdError(f"Task '{args.task_id}' not found.", code=3)
+            task["status"] = "done"
+            task["completed_at"] = now_utc_iso()
+            save_scheduler_config(cfg_path, data)
+        print(f"Marked {args.task_id} as done.")
+        return 0
+
+    if args.queue_action == "rm":
+        with scheduler_lock(cfg_path):
+            data = load_scheduler_config(cfg_path)
+            before = len(data["tasks"])
+            data["tasks"] = [t for t in data["tasks"] if t["id"] != args.task_id]
+            if len(data["tasks"]) == before:
+                raise HerdError(f"Task '{args.task_id}' not found.", code=3)
+            save_scheduler_config(cfg_path, data)
+        print(f"Removed task {args.task_id}.")
+        return 0
+
+    raise HerdError(f"Unknown queue action: {args.queue_action}", code=2)
+
+
+def select_next_dispatch(
+    data: dict[str, Any],
+    snap: dict[str, Any],
+    live_terms: list[dict[str, Any]],
+    app_state: dict[str, Any] | None,
+) -> tuple[int, dict[str, Any], dict[str, Any], dict[str, Any]] | tuple[None, None, None, None]:
+    """Select (project_index, project, task, target_terminal) honoring pacing & idle panels."""
+    projects = data["projects"]
+    if not projects:
+        return None, None, None, None
+
+    pol = snap["policy"]
+    raw_agy_5h = (snap["agy"].get("session_5h") or {}).get("used_pct")
+    raw_codex = (snap["codex"].get("primary_window") or {}).get("used_pct")
+    agy_unknown = (raw_agy_5h is None) or (snap["agy"].get("telemetry_status") == "unavailable")
+    codex_unknown = raw_codex is None
+    # Guard against None when telemetry is unavailable; use unavailable token soft-cap conservatively.
+    agy_5h_used = 0.0 if raw_agy_5h is None else float(raw_agy_5h)
+    codex_used = 0.0 if raw_codex is None else float(raw_codex)
+    agy_soft = (
+        snap["agy"].get("today_tokens", 0) >= pol.get("agy_unavailable_token_soft_cap", 40_000_000)
+        if agy_unknown
+        else (agy_5h_used >= pol["agy_5h_soft_cap"])
+    )
+    codex_soft = False if codex_unknown else (codex_used >= pol["codex_soft_cap"])
+
+    n = len(projects)
+    start = int(data.get("cursor") or 0) % n
+    ordered_indices = [(start + i) % n for i in range(n)]
+
+    for idx in ordered_indices:
+        proj = projects[idx]
+        if not proj.get("enabled", True):
+            continue
+        pending = [t for t in data["tasks"] if t["project"] == proj["name"] and t["status"] == "pending"]
+        if not pending:
+            continue
+        pending.sort(key=lambda t: (int(t.get("priority", 2)), str(t.get("created_at") or "")))
+
+        # In PACE mode, filter roles toward whichever provider still has headroom when possible.
+        reviewer_backend = str(pol.get("reviewer_backend") or "claude").strip().lower()
+        if snap["pacing"] == "PACE" and reviewer_backend == "codex":
+            if agy_soft and not codex_soft:
+                rev_only = [t for t in pending if t["role"] == "reviewer"]
+                if rev_only:
+                    pending = rev_only
+            elif codex_soft and not agy_soft:
+                non_rev = [t for t in pending if t["role"] != "reviewer"]
+                if non_rev:
+                    pending = non_rev
+
+        for task in pending:
+            try:
+                term = resolve_role_terminal(
+                    task["role"],
+                    live_terms,
+                    space_hint=proj.get("space"),
+                    cwd_hint=Path(proj["path"]),
+                    app_state=app_state,
+                )
+            except HerdError:
+                continue
+            st = (term.get("status") or {}).get("state")
+            if st in ("working", "blocked"):
+                continue
+            return idx, proj, task, term
+
+    return None, None, None, None
+
+
+def execute_queued_task(proj: dict[str, Any], task: dict[str, Any], term: dict[str, Any]) -> None:
+    proj_cwd = Path(proj["path"]).resolve()
+    role = task["role"]
+    cid, crole = caller_identity()
+
+    if role == "architect":
+        dispatch_architect_impl(
+            kind="arch",
+            target=f"{task['title']}\n\n{task['prompt']}",
+            cwd=proj_cwd,
+            space_hint=proj.get("space"),
+            wait=False,
+            timeout=None,
+        )
+    elif role == "executor":
+        if task.get("files"):
+            dispatch_executor_impl(
+                task_id=task["id"],
+                files_csv=",".join(task["files"]),
+                task_text=task["prompt"],
+                cwd=proj_cwd,
+                space_hint=proj.get("space"),
+                wait=False,
+                timeout=None,
+            )
+        else:
+            send_to_terminal(
+                term["address"],
+                "executor",
+                f"Queued task `{task['id']}` ({task['title']}) in `{proj_cwd}`.\nActivate `herd-executor`.\n{task['prompt']}",
+                caller_id=cid,
+                caller_role=crole,
+            )
+    elif role == "reviewer":
+        dispatch_review_impl(
+            cwd=proj_cwd,
+            ultra=bool(task.get("ultra")),
+            base=None,
+            scope=f"[{task['id']}] {task['title']}\n{task['prompt']}",
+            spec=None,
+            space_hint=proj.get("space"),
+            wait=False,
+            timeout=None,
+        )
+    else:
+        send_to_terminal(
+            term["address"],
+            "orchestrator",
+            f"Queued orchestrator task `{task['id']}` ({task['title']}) in `{proj_cwd}`.\nActivate `herd-orchestrator`.\n{task['prompt']}",
+            caller_id=cid,
+            caller_role=crole,
+        )
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config)
+
+    if args.sched_action == "daemon-install":
+        herd_ctl_bin = shutil.which("herd-ctl") or str(Path.home() / ".local" / "bin" / "herd-ctl")
+        SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        svc = SYSTEMD_USER_DIR / "herd-scheduler.service"
+        tmr = SYSTEMD_USER_DIR / "herd-scheduler.timer"
+        svc.write_text(
+            f"[Unit]\n"
+            f"Description=Herd Usage-Paced Multi-Project Scheduler Tick\n\n"
+            f"[Service]\n"
+            f"Type=oneshot\n"
+            f"ExecStart={herd_ctl_bin} schedule tick --refresh\n",
+            encoding="utf-8",
+        )
+        tmr.write_text(
+            f"[Unit]\n"
+            f"Description=Run Herd Scheduler every {args.interval_min} minutes\n\n"
+            f"[Timer]\n"
+            f"OnBootSec=5min\n"
+            f"OnUnitActiveSec={args.interval_min}min\n"
+            f"Persistent=true\n\n"
+            f"[Install]\n"
+            f"WantedBy=timers.target\n",
+            encoding="utf-8",
+        )
+        run_cmd(["systemctl", "--user", "daemon-reload"], check=False)
+        if args.start:
+            run_cmd(["systemctl", "--user", "enable", "--now", "herd-scheduler.timer"])
+            print(f"Installed and started {tmr} (every {args.interval_min}m).")
+        else:
+            print(f"Installed {svc} and {tmr} (every {args.interval_min}m).")
+            print("Enable with: systemctl --user enable --now herd-scheduler.timer")
+        return 0
+
+    if args.sched_action == "daemon-remove":
+        run_cmd(["systemctl", "--user", "disable", "--now", "herd-scheduler.timer"], check=False)
+        for fname in ("herd-scheduler.timer", "herd-scheduler.service"):
+            p = SYSTEMD_USER_DIR / fname
+            if p.exists():
+                p.unlink()
+        run_cmd(["systemctl", "--user", "daemon-reload"], check=False)
+        print("Removed herd-scheduler systemd user timer and service.")
+        return 0
+
+    if args.sched_action == "status":
+        data = load_scheduler_config(cfg_path)
+        snap = collect_usage_snapshot(refresh=args.refresh, policy=data["policy"])
+        pending_count = sum(1 for t in data["tasks"] if t["status"] == "pending")
+        next_candidate = None
+        if snap["pacing"] != "HOLD_UNTIL_RESET" and data["projects"] and pending_count > 0:
+            live_terms = get_live_terminals()
+            app_state = herdr_app_ls_safe()
+            idx, proj, task, term = select_next_dispatch(data, snap, live_terms, app_state)
+            if task and proj and term:
+                next_candidate = {"project": proj["name"], "task_id": task["id"], "role": task["role"], "terminal": term["address"], "title": task["title"]}
+
+        payload = {
+            "usage": snap,
+            "cursor": data["cursor"],
+            "projects": len(data["projects"]),
+            "pending_tasks": pending_count,
+            "next_dispatch": next_candidate,
+            "recent_history": data["history"][-5:],
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+            return 0
+        print(f"Schedule Status | Pacing: {snap['pacing']} | Backend: {snap['policy'].get('reviewer_backend', 'claude')} | Projects: {len(data['projects'])} | Pending Tasks: {pending_count} | Cursor: {data['cursor']}")
+        if snap["reasons"]:
+            print(f"  Pacing notes: {'; '.join(snap['reasons'])}")
+        if snap.get("notes"):
+            print(f"  Info: {'; '.join(snap['notes'])}")
+        if next_candidate:
+            print(
+                f"  Next eligible: [{next_candidate['project']}] {next_candidate['task_id']} -> "
+                f"{next_candidate['role']} ({next_candidate['terminal']}): {next_candidate['title']}"
+            )
+        else:
+            print("  Next eligible: none ready (empty queue, busy panels, or HOLD_UNTIL_RESET)")
+        return 0
+
+    if args.sched_action == "tick":
+        with scheduler_lock(cfg_path):
+            data = load_scheduler_config(cfg_path)
+            snap = collect_usage_snapshot(refresh=args.refresh, policy=data["policy"])
+            if snap["pacing"] == "HOLD_UNTIL_RESET":
+                print(f"HOLD_UNTIL_RESET: skipping dispatch ({'; '.join(snap['reasons'])})")
+                return 0
+            if snap["pacing"] == "TELEMETRY_UNAVAILABLE":
+                print("Warning: AGY quota telemetry unavailable (fail-open; monitoring local tokens).", file=sys.stderr)
+            if not data["projects"]:
+                print("No projects in scheduler queue.")
+                return 0
+            live_terms = get_live_terminals()
+            app_state = herdr_app_ls_safe()
+            idx, proj, task, term = select_next_dispatch(data, snap, live_terms, app_state)
+            if idx is None or proj is None or task is None or term is None:
+                print(f"No idle panel with eligible pending tasks (pacing={snap['pacing']}).")
+                return 0
+
+            if args.dry_run:
+                print(
+                    f"DRY-RUN WOULD DISPATCH [{proj['name']}] {task['id']} -> {task['role']} ({term['address']}) | "
+                    f"pacing={snap['pacing']} | title={task['title']}"
+                )
+                return 0
+
+            execute_queued_task(proj, task, term)
+            ts = now_utc_iso()
+            task["status"] = "dispatched"
+            task["dispatched_at"] = ts
+            task["target_terminal"] = term["address"]
+            proj["last_dispatched_at"] = ts
+            data["cursor"] = (idx + 1) % len(data["projects"])
+            data["history"].append(
+                {
+                    "at": ts,
+                    "project": proj["name"],
+                    "task_id": task["id"],
+                    "role": task["role"],
+                    "terminal": term["address"],
+                    "pacing": snap["pacing"],
+                }
+            )
+            data["history"] = data["history"][-200:]
+            save_scheduler_config(cfg_path, data)
+            print(f"Dispatched [{proj['name']}] {task['id']} -> {task['role']} ({term['address']}) | next cursor={data['cursor']}")
+            return 0
+
+    raise HerdError(f"Unknown schedule action: {args.sched_action}", code=2)
+
+
+# --- Status, Resolve, Labeling, Lock & Dispatches ---
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).resolve()
+    terms = get_live_terminals()
+    app_state = herdr_app_ls_safe()
+    pane_map = build_pane_map(app_state)
+
+    roles_data: dict[str, Any] = {}
+    for role, meta in ROLE_META.items():
+        try:
+            t = resolve_role_terminal(role, terms, space_hint=args.space, cwd_hint=cwd, app_state=app_state)
+            addr = t["address"]
+            pm = pane_map.get(addr, {})
+            fg = t.get("foreground") or {}
+            st = (t.get("status") or {}).get("state") or "plain"
+            roles_data[role] = {
+                "panel": int(meta["panel"]),
+                "terminal": addr,
+                "pane": pm.get("pane"),
+                "agent": t.get("labels", {}).get("herd.agent") or meta["agent"],
+                "model": t.get("labels", {}).get("herd.model") or meta["model"],
+                "status": st,
+                "foreground": fg.get("name"),
+                "foreground_argv": fg.get("argv"),
+                "cwd": fg.get("cwd") or t.get("cwd"),
+                "where": t.get("labels", {}).get("where"),
+            }
+        except HerdError:
+            roles_data[role] = {
+                "panel": int(meta["panel"]),
+                "terminal": None,
+                "pane": None,
+                "agent": meta["agent"],
+                "model": meta["model"],
+                "status": "unmapped",
+            }
+
+    locks = parse_locks_md(find_herd_root(cwd) / "LOCKS.md")
+    payload = {"cwd": str(cwd), "space": args.space, "roles": roles_data, "locks": locks}
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"Herd Status (cwd: {cwd}" + (f", space: {args.space})" if args.space else ")"))
+    print("-" * 88)
+    print(f"{'PANEL':<6} {'ROLE':<13} {'TERM':<6} {'STATUS':<10} {'MODEL':<26} {'CWD'}")
+    print("-" * 88)
+    for role in ("orchestrator", "architect", "executor", "reviewer"):
+        d = roles_data[role]
+        term = d["terminal"] or "-"
+        st = d["status"]
+        model = d["model"]
+        tcwd = d.get("cwd") or "-"
+        print(f"{d['panel']:<6} {role:<13} {term:<6} {st:<10} {model:<26} {tcwd}")
+    print("-" * 88)
+    if locks:
+        print(f"Active Locks ({len(locks)}):")
+        for r in locks:
+            print(f"  - [{r['owner']}] {r['task_id']}: {r['paths']} ({r['acquired_at']}) {r.get('note', '')}")
+    else:
+        print(f"Active Locks: none ({find_herd_root(cwd) / 'LOCKS.md'})")
+    return 0
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    t = resolve_role_terminal(args.role, space_hint=args.space, cwd_hint=Path(args.cwd).resolve())
+    print(t["address"])
+    return 0
+
+
+def apply_role_labels(terminal_id: str, role: str, model_override: str | None = None) -> None:
+    meta = ROLE_META[role]
+    model_val = model_override or meta["model"]
+    run_cmd(
+        [
+            "hc",
+            "label",
+            terminal_id,
+            f"herd.role={role}",
+            f"herd.panel={meta['panel']}",
+            f"herd.agent={meta['agent']}",
+            f"herd.model={model_val}",
+        ]
+    )
+
+
+def detect_reviewer_model(term_info: dict[str, Any], screen: str = "") -> str:
+    app_name = ((term_info.get("status") or {}).get("app") or "").lower()
+    fg_name = ((term_info.get("foreground") or {}).get("name") or "").lower()
+    argv = (term_info.get("foreground") or {}).get("argv") or []
+    joined = " ".join(argv).lower()
+    if app_name == "codex" or fg_name == "codex" or "codex" in joined:
+        if "reviewer-ultra" in joined or "ultra" in joined:
+            return "GPT-5.6 Terra (ULTRA)"
+        return "GPT-5.6 Terra (MAX)"
+    if "claude-opus-5-5" in joined or "Claude Opus 5.5" in screen:
+        return "Claude Opus 5.5 (High)"
+    if "claude-sonnet-5-5" in joined or "Claude Sonnet 5.5" in screen:
+        return "Claude Sonnet 5.5 (High)"
+    if "gemini-4-neon-xhigh" in joined or "Gemini 4 Neon (XHigh)" in screen:
+        return "Gemini 4 Neon (XHigh)"
+    return ROLE_META["reviewer"]["model"]
+
+
+detect_codex_effort = detect_reviewer_model
+
+
+def cmd_label_current(args: argparse.Namespace) -> int:
+    assignments: dict[str, str] = {}
+    for role in ("orchestrator", "architect", "executor", "reviewer"):
+        val = getattr(args, role)
+        if val:
+            assignments[role] = val
+
+    screens: dict[str, str] = {}
+    if args.auto or not assignments:
+        app_state = herdr_app_ls_safe()
+        terms = {t["address"]: t for t in get_live_terminals()}
+        pane_terms: list[str] = []
+        if app_state:
+            for sp in app_state.get("spaces", []):
+                if sp.get("active"):
+                    for tab in sp.get("tabs", []):
+                        if tab.get("active"):
+                            pane_terms = [x["terminal"] for x in tab.get("terminals", []) if x.get("terminal")]
+
+        unmatched_by_argv: list[str] = []
+        # Pass 1: classify strictly from process / argv metadata first (never let scrollback override --model).
+        for addr in pane_terms:
+            t = terms.get(addr)
+            if not t:
+                continue
+            app_name = ((t.get("status") or {}).get("app") or "").lower()
+            fg_name = ((t.get("foreground") or {}).get("name") or "").lower()
+            argv_tokens = [str(x).lower() for x in ((t.get("foreground") or {}).get("argv") or [])]
+            argv_str = " ".join(argv_tokens)
+            if (
+                app_name == "codex"
+                or fg_name == "codex"
+                or "claude-sonnet-5-5" in argv_str
+                or "claude-opus-5-5" in argv_str
+                or "gemini-4-neon-xhigh" in argv_str
+            ):
+                if "reviewer" not in assignments:
+                    assignments["reviewer"] = addr
+                    continue
+            elif (
+                "gemini-4-carbon" in argv_str
+                or "gemini-pro-orchestrator-argon" in argv_str
+                or "gemini-4-argon" in argv_str
+                or "gemini-pro-orchestrator" in argv_tokens
+            ):
+                if "architect" not in assignments:
+                    assignments["architect"] = addr
+                    continue
+            elif "gemini-4-hydrogen" in argv_str:
+                if "executor" not in assignments:
+                    assignments["executor"] = addr
+                    continue
+            elif "gemini-pro-orchestrator-neon" in argv_str or "gemini-4-neon" in argv_str:
+                if "orchestrator" not in assignments:
+                    assignments["orchestrator"] = addr
+                    continue
+            unmatched_by_argv.append(addr)
+
+        # Pass 2: fallback to top 12 header lines only for panes without explicit --model/app metadata.
+        for addr in unmatched_by_argv:
+            screen = run_cmd(["hc", "read", addr, "--lines", "0"], check=False).stdout
+            header = "\n".join(screen.splitlines()[:12])
+            screens[addr] = header
+            if (
+                "Gemini 4 Carbon" in header
+                or "Orchestrator (Carbon)" in header
+                or "Orchestrator (Argon)" in header
+            ) and "architect" not in assignments:
+                assignments["architect"] = addr
+            elif "Gemini 4 Hydrogen" in header and "executor" not in assignments:
+                assignments["executor"] = addr
+            elif "Orchestrator (Neon)" in header and "orchestrator" not in assignments:
+                assignments["orchestrator"] = addr
+            elif ("Claude Sonnet 5.5" in header or "Claude Opus 5.5" in header) and "reviewer" not in assignments:
+                assignments["reviewer"] = addr
+
+    if not assignments:
+        raise HerdError("No terminal IDs provided and --auto found no matching panels.", code=2)
+
+    terms_map = {t["address"]: t for t in get_live_terminals()}
+    for role, tid in assignments.items():
+        if tid not in terms_map:
+            raise HerdError(f"Terminal '{tid}' for role '{role}' is not live.", code=3)
+        scr = screens.get(tid) or (run_cmd(["hc", "read", tid, "--lines", "0"], check=False).stdout if role == "reviewer" else "")
+        model_val = detect_reviewer_model(terms_map[tid], scr) if role == "reviewer" else None
+        apply_role_labels(tid, role, model_override=model_val)
+        print(f"Labeled {tid} -> herd.role={role} (panel {ROLE_META[role]['panel']})")
+    return 0
+
+
+def cmd_lock(args: argparse.Namespace) -> int:
+    root = Path(args.cwd).resolve()
+    herd_dir = find_herd_root(root)
+    locks_path = herd_dir / "LOCKS.md"
+
+    if args.lock_action == "list":
+        rows = parse_locks_md(locks_path)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        if not rows:
+            print("No active locks.")
+            return 0
+        for r in rows:
+            print(f"[{r['owner']}] {r['task_id']}: {r['paths']} ({r['acquired_at']}) {r.get('note', '')}")
+        return 0
+
+    if args.lock_action == "check":
+        files = [f.strip() for f in args.files.split(",") if f.strip()]
+        if not files:
+            raise HerdError("--files must specify at least one path or glob.", code=2)
+        with herd_flock(herd_dir):
+            rows = parse_locks_md(locks_path)
+        conflicts = find_lock_conflicts(rows, args.owner, files, root)
+        if conflicts:
+            print(f"LOCK CONFLICT for owner={args.owner}:", file=sys.stderr)
+            for row, cand, held in conflicts:
+                print(
+                    f"  - '{cand}' overlaps lock held by [{row['owner']}] task={row['task_id']} on '{held}' ({row.get('note', '')})",
+                    file=sys.stderr,
+                )
+            return 2
+        print(f"CLEAR: no overlapping locks for owner={args.owner} on {', '.join(files)}")
+        return 0
+
+    if args.lock_action == "acquire":
+        files = [normalize_path_spec(f, root) for f in args.files.split(",") if f.strip()]
+        if not files:
+            raise HerdError("--files must specify at least one path or glob.", code=2)
+        with herd_flock(herd_dir):
+            rows = parse_locks_md(locks_path)
+            conflicts = find_lock_conflicts(rows, args.owner, files, root)
+            if conflicts:
+                print(f"LOCK REFUSED for owner={args.owner} task={args.task}:", file=sys.stderr)
+                for row, cand, held in conflicts:
+                    print(
+                        f"  - '{cand}' overlaps active lock [{row['owner']}] task={row['task_id']} on '{held}'",
+                        file=sys.stderr,
+                    )
+                return 2
+            rows = [r for r in rows if not (r["owner"] == args.owner and r["task_id"] == args.task)]
+            rows.append(
+                {
+                    "owner": args.owner,
+                    "task_id": args.task,
+                    "paths": ", ".join(files),
+                    "acquired_at": now_iso(),
+                    "note": args.note or "",
+                }
+            )
+            write_locks_md(locks_path, rows)
+        print(f"LOCK ACQUIRED: [{args.owner}] {args.task} -> {', '.join(files)}")
+        return 0
+
+    if args.lock_action == "release":
+        if not args.task and not args.owner:
+            raise HerdError("Specify --task <id> or --owner <owner> to release.", code=2)
+        with herd_flock(herd_dir):
+            rows = parse_locks_md(locks_path)
+            kept: list[dict[str, str]] = []
+            removed = 0
+            for r in rows:
+                match_task = args.task and r["task_id"] == args.task
+                match_owner = args.owner and r["owner"] == args.owner
+                if (
+                    (args.task and args.owner and match_task and match_owner)
+                    or (args.task and not args.owner and match_task)
+                    or (args.owner and not args.task and match_owner)
+                ):
+                    removed += 1
+                else:
+                    kept.append(r)
+            write_locks_md(locks_path, kept)
+        print(f"Released {removed} lock(s).")
+        return 0
+
+    raise HerdError(f"Unknown lock action: {args.lock_action}", code=2)
+
+
+def send_to_terminal(
+    target_id: str,
+    target_role: str,
+    body: str,
+    *,
+    caller_id: str,
+    caller_role: str,
+    wait: bool = False,
+    timeout: int | None = None,
+    force: bool = False,
+) -> None:
+    info = hc_json(["get", target_id])
+    state = (info.get("status") or {}).get("state")
+    if state == "blocked" and not force:
+        raise HerdError(
+            f"Target {target_role} ({target_id}) is currently 'blocked' waiting for user input. "
+            f"Inspect with 'hc read {target_id}' or pass --force.",
+            code=9,
+        )
+
+    if wait:
+        footer = (
+            "[SYNC WAIT PROTOCOL: The caller is waiting synchronously for this turn to complete. "
+            "Do NOT run hc send back to the caller while they wait; write your output artifact, "
+            "run herd-ctl git-record, and finish your turn with a concise summary.]"
+        )
+    else:
+        footer = (
+            f"[REPLY PROTOCOL: When done or blocked, write your output artifact and run: "
+            f"hc send {caller_id} \"<concise summary + artifact path>\"]"
+        )
+
+    payload = (
+        f"[HERD HANDOFF | from={caller_id} ({caller_role}) -> to={target_id} ({target_role})]\n"
+        f"{body.strip()}\n"
+        f"{footer}"
+    )
+    cmd = ["hc", "send"]
+    if force:
+        cmd.append("--force")
+    if wait:
+        cmd.append("--wait")
+        hc_wait_timeout = timeout if timeout is not None else 360
+        cmd.extend(["--timeout", str(hc_wait_timeout)])
+    cmd.extend([target_id, payload])
+    sub_timeout = ((timeout if timeout is not None else 360) + 60) if wait else 60
+    proc = run_cmd(cmd, timeout=sub_timeout)
+    if proc.stdout.strip():
+        print(proc.stdout.strip())
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    terms = get_live_terminals()
+    target = resolve_role_terminal(args.role, terms, space_hint=args.space, cwd_hint=Path(args.cwd).resolve())
+    role = normalize_role(args.role)
+    cid, crole = caller_identity(terms)
+    send_to_terminal(
+        target["address"],
+        role,
+        args.message,
+        caller_id=cid,
+        caller_role=crole,
+        wait=args.wait,
+        timeout=args.timeout,
+        force=args.force,
+    )
+    return 0
+
+
+def next_seq_file(directory: Path, prefix: str) -> tuple[str, Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    max_num = 0
+    pat = re.compile(rf"^{re.escape(prefix)}-(\d+)\.md$")
+    for p in directory.iterdir():
+        m = pat.match(p.name)
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    num = max_num + 1
+    code = f"{prefix}-{num:03d}"
+    return code, directory / f"{code}.md"
+
+
+def dispatch_architect_impl(
+    *,
+    kind: str,
+    target: str,
+    cwd: Path,
+    space_hint: str | None,
+    wait: bool,
+    timeout: int | None,
+) -> None:
+    herd_dir = find_herd_root(cwd)
+    arch_dir = herd_dir / "arch"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+
+    kind_map = {
+        "plan-review": ("PLAN-REVIEW", "Independent Plan Review"),
+        "arch": ("ADR", "Architecture Analysis & Design"),
+        "db-security": ("DB-SECURITY", "Database & Security Deep Audit"),
+        "hard-bug": ("RCA", "Hard Bug Root-Cause Analysis"),
+    }
+    out_prefix, title = kind_map[kind]
+    req_id, req_file = next_seq_file(arch_dir, "REQ")
+    seq_num = req_id.split("-")[1]
+    out_file = arch_dir / f"{out_prefix}-{seq_num}.md"
+
+    safe_cwd = redact_repo_path(cwd, cwd)
+    safe_target = sanitize_herd_doc_text(str(target), cwd)
+    safe_out = redact_repo_path(out_file, cwd)
+
+    brief = (
+        f"# {title} Request (`{req_id}`)\n\n"
+        f"- **Kind**: `{kind}`\n"
+        f"- **Workspace**: `{safe_cwd}`\n"
+        f"- **Target**: `{safe_target}`\n"
+        f"- **Requested At**: {now_iso()}\n"
+        f"- **Expected Output Artifact**: `{safe_out}`\n\n"
+        f"## Instructions\n"
+        f"1. Activate skill `herd-architect`.\n"
+        f"2. Run `herd-ctl git-history --cwd {safe_cwd}` and read `.herd/MEMORY.md` (if present) + `{safe_target}` directly.\n"
+        f"3. Write your structured report to `{safe_out}` with verdict (`SOLID` | `REVISE_PLAN` | `REJECT_ARCHITECTURE` for plan/arch reviews, or root-cause/fix blueprint).\n"
+        f"4. Record your artifact in Git via `herd-ctl git-record --cwd {safe_cwd} --role architect --task {req_id} --verdict <VERDICT> --summary \"{kind} {req_id}\"`.\n"
+        f"5. Do NOT implement feature code on Neon's behalf.\n"
+    )
+    req_file.write_text(brief, encoding="utf-8")
+
+    terms = get_live_terminals()
+    target_term = resolve_role_terminal("architect", terms, space_hint=space_hint, cwd_hint=cwd)
+    cid, crole = caller_identity(terms)
+    msg = (
+        f"Task `{req_id}` ({title}) in `{cwd}`.\n"
+        f"Activate skill `herd-architect`, read `{req_file}` and target `{target}`, "
+        f"write your structured analysis + verdict to `{out_file}`, and record in Git (`herd-ctl git-record --role architect`)."
+    )
+    send_to_terminal(
+        target_term["address"],
+        "architect",
+        msg,
+        caller_id=cid,
+        caller_role=crole,
+        wait=wait,
+        timeout=timeout,
+    )
+    print(f"Dispatched {kind} -> architect ({target_term['address']}) | brief={req_file} | output={out_file}")
+
+
+def cmd_dispatch_architect(args: argparse.Namespace) -> int:
+    dispatch_architect_impl(
+        kind=args.kind,
+        target=args.target,
+        cwd=Path(args.cwd).resolve(),
+        space_hint=args.space,
+        wait=args.wait,
+        timeout=args.timeout,
+    )
+    return 0
+
+
+def dispatch_executor_impl(
+    *,
+    task_id: str,
+    files_csv: str,
+    task_text: str,
+    cwd: Path,
+    space_hint: str | None,
+    wait: bool,
+    timeout: int | None,
+) -> int:
+    herd_dir = find_herd_root(cwd)
+    tasks_dir = herd_dir / "tasks"
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    locks_path = herd_dir / "LOCKS.md"
+
+    files = [normalize_path_spec(f, cwd) for f in files_csv.split(",") if f.strip()]
+    if not files:
+        raise HerdError("--files is required and must list exact disjoint files/paths.", code=2)
+
+    with herd_flock(herd_dir):
+        rows = parse_locks_md(locks_path)
+        conflicts = find_lock_conflicts(rows, "executor", files, cwd)
+        if conflicts:
+            print("DISPATCH BLOCKED: target files overlap active non-executor lock(s):", file=sys.stderr)
+            for row, cand, held in conflicts:
+                print(
+                    f"  - '{cand}' overlaps [{row['owner']}] task={row['task_id']} on '{held}'",
+                    file=sys.stderr,
+                )
+            return 2
+
+        rows = [r for r in rows if not (r["owner"] == "executor" and r["task_id"] == task_id)]
+        rows.append(
+            {
+                "owner": "executor",
+                "task_id": task_id,
+                "paths": ", ".join(files),
+                "acquired_at": now_iso(),
+                "note": task_text[:80],
+            }
+        )
+        write_locks_md(locks_path, rows)
+
+    task_file = tasks_dir / f"{task_id}.md"
+    safe_cwd = redact_repo_path(cwd, cwd)
+    safe_task_text = sanitize_herd_doc_text(task_text, cwd)
+    task_doc = (
+        f"# Standalone Task (`{task_id}`)\n\n"
+        f"- **Owner**: `executor` (Panel 3 — Gemini 4 Hydrogen)\n"
+        f"- **Workspace**: `{safe_cwd}`\n"
+        f"- **Allowed Files / Scope**: {', '.join(f'`{f}`' for f in files)}\n"
+        f"- **Assigned At**: {now_iso()}\n\n"
+        f"## Objective\n{safe_task_text}\n\n"
+        f"## Mandatory Guardrails\n"
+        f"1. Activate skill `herd-executor`.\n"
+        f"2. Run `herd-ctl lock check --cwd {safe_cwd} --owner executor --files {','.join(files)}` before editing.\n"
+        f"3. Touch ONLY the Allowed Files above. If this task overlaps Neon's active work, STOP immediately.\n"
+        f"4. Run relevant tests/checks for your changes.\n"
+        f"5. Record changes in Git via `herd-ctl git-record --cwd {safe_cwd} --role executor --task {task_id} --files {','.join(files)} --summary \"...\"`.\n"
+        f"6. Release lock (`herd-ctl lock release --cwd {safe_cwd} --task {task_id}`) and report via `hc send`.\n"
+    )
+    task_file.write_text(task_doc, encoding="utf-8")
+
+    terms = get_live_terminals()
+    target = resolve_role_terminal("executor", terms, space_hint=space_hint, cwd_hint=cwd)
+    cid, crole = caller_identity(terms)
+    msg = (
+        f"Standalone task `{task_id}` in `{cwd}`.\n"
+        f"Activate skill `herd-executor` and read `{task_file}`.\n"
+        f"Allowed files ONLY: {', '.join(files)}.\n"
+        f"Objective: {task_text}\n"
+        f"Verify lock (`herd-ctl lock check`), implement & test locally, commit with `herd-ctl git-record --role executor`, "
+        f"and release lock (`herd-ctl lock release --cwd {cwd} --task {task_id}`)."
+    )
+    send_to_terminal(
+        target["address"],
+        "executor",
+        msg,
+        caller_id=cid,
+        caller_role=crole,
+        wait=wait,
+        timeout=timeout,
+    )
+    print(f"Dispatched {task_id} -> executor ({target['address']}) | task={task_file} | locked={', '.join(files)}")
+    return 0
+
+
+def cmd_dispatch_executor(args: argparse.Namespace) -> int:
+    return dispatch_executor_impl(
+        task_id=args.task_id,
+        files_csv=args.files,
+        task_text=args.task,
+        cwd=Path(args.cwd).resolve(),
+        space_hint=args.space,
+        wait=args.wait,
+        timeout=args.timeout,
+    )
+
+
+def cmd_dispatch_intake(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).resolve()
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", args.slug.strip()).strip("-") or "intake"
+    herd_dir = find_herd_root(cwd)
+    intake_dir = herd_dir / "intake"
+    intake_dir.mkdir(parents=True, exist_ok=True)
+    locks_path = herd_dir / "LOCKS.md"
+
+    locked_paths = [
+        f".herd/intake/{slug}-answers.json",
+        f".herd/intake/{slug}-answers.md",
+        f".herd/intake/{slug}-form.html",
+    ]
+    task_id = f"intake-{slug}"
+    with herd_flock(herd_dir):
+        rows = parse_locks_md(locks_path)
+        conflicts = find_lock_conflicts(rows, "executor", locked_paths, cwd)
+        if conflicts:
+            print("INTAKE DISPATCH BLOCKED: lock conflict:", file=sys.stderr)
+            for row, cand, held in conflicts:
+                print(f"  - '{cand}' overlaps [{row['owner']}] task={row['task_id']} on '{held}'", file=sys.stderr)
+            return 2
+        rows = [r for r in rows if not (r["owner"] == "executor" and r["task_id"] == task_id)]
+        rows.append(
+            {
+                "owner": "executor",
+                "task_id": task_id,
+                "paths": ", ".join(locked_paths),
+                "acquired_at": now_iso(),
+                "note": f"Real-data user intake ({slug})",
+            }
+        )
+        write_locks_md(locks_path, rows)
+
+    req_file = intake_dir / f"{slug}-req.md"
+    ans_json = intake_dir / f"{slug}-answers.json"
+    ans_md = intake_dir / f"{slug}-answers.md"
+    schema_ref = redact_repo_path(args.schema, cwd) if args.schema else "(infer fields from project mock slots + topic)"
+    topic = sanitize_herd_doc_text(
+        args.topic or "Collect real personal/business data from the user to eliminate all MOCK placeholders.",
+        cwd,
+    )
+    safe_cwd = redact_repo_path(cwd, cwd)
+    safe_ans_json = redact_repo_path(ans_json, cwd)
+    safe_ans_md = redact_repo_path(ans_md, cwd)
+
+    req_file.write_text(
+        f"# Real-Data User Intake Request (`{slug}`)\n\n"
+        f"- **Owner**: `executor` (Panel 3 — Gemini 4 Hydrogen)\n"
+        f"- **Workspace**: `{safe_cwd}`\n"
+        f"- **Schema / Mock Slots**: `{schema_ref}`\n"
+        f"- **Topic**: {topic}\n"
+        f"- **Output JSON**: `{safe_ans_json}`\n"
+        f"- **Output Summary**: `{safe_ans_md}`\n"
+        f"- **Requested At**: {now_iso()}\n\n"
+        f"## Instructions\n"
+        f"1. Activate skill `herd-intake` (and `herd-executor`).\n"
+        f"2. Present concise, structured questions to the user in Panel 3 (or local HTML form `.herd/intake/{slug}-form.html` if large).\n"
+        f"3. Reject empty/mock placeholders (`Lorem`, `Acme`, fake stats).\n"
+        f"4. Save verified answers to `{safe_ans_json}` and `{safe_ans_md}`.\n"
+        f"5. Commit via `herd-ctl git-record --cwd {safe_cwd} --role executor --task {task_id} --files .herd/intake/{slug}-answers.json,.herd/intake/{slug}-answers.md --summary \"collect verified intake {slug}\"`.\n"
+        f"6. Release lock (`herd-ctl lock release --cwd {safe_cwd} --task {task_id}`) and notify Neon via `hc send`.\n",
+        encoding="utf-8",
+    )
+
+    terms = get_live_terminals()
+    target = resolve_role_terminal("executor", terms, space_hint=args.space, cwd_hint=cwd)
+    cid, crole = caller_identity(terms)
+    msg = (
+        f"Real-data user intake `{slug}` in `{cwd}`.\n"
+        f"Activate skill `herd-intake`, read `{req_file}` and schema `{schema_ref}`, "
+        f"run an interactive Q&A/form with the user in this panel, write verified `{ans_json}` + `{ans_md}`, "
+        f"commit via `herd-ctl git-record --role executor`, and release lock `{task_id}`."
+    )
+    send_to_terminal(
+        target["address"],
+        "executor",
+        msg,
+        caller_id=cid,
+        caller_role=crole,
+        wait=args.wait,
+        timeout=args.timeout,
+    )
+    print(f"Dispatched intake '{slug}' -> executor ({target['address']}) | req={req_file}")
+    return 0
+
+
+def git_info_safe(cwd: Path, base: str | None) -> dict[str, str]:
+    def git(cmd: list[str]) -> str:
+        p = run_cmd(["git", "-C", str(cwd), *cmd], check=False)
+        return p.stdout.strip() if p.returncode == 0 else ""
+
+    if git(["rev-parse", "--is-inside-work-tree"]) != "true":
+        return {"is_git": "false", "branch": "-", "head": "-", "status": "(not a git repository)", "diff_stat": ""}
+
+    branch = git(["rev-parse", "--abbrev-ref", "HEAD"]) or "HEAD"
+    head = git(["rev-parse", "--short", "HEAD"]) or "unborn"
+    status = git(["status", "--short"]) or "(clean working tree)"
+    if base:
+        diff_stat = git(["diff", "--stat", f"{base}...HEAD"]) or git(["diff", "--stat", base])
+    else:
+        diff_stat = git(["diff", "--stat"]) or git(["diff", "--cached", "--stat"]) or "(no unstaged/staged diff vs HEAD)"
+    return {"is_git": "true", "branch": branch, "head": head, "status": status, "diff_stat": diff_stat}
+
+
+def resolve_colab_maya_script() -> Path:
+    """Locate colab_maya.py from HERD_COLAB_DIR, installed data dir, or repo tree."""
+    env_dir = os.environ.get("HERD_COLAB_DIR")
+    candidates = []
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser() / "colab_maya.py")
+    candidates.append(Path.home() / ".local" / "share" / "herd" / "colab-maya" / "colab_maya.py")
+    candidates.append(Path(__file__).resolve().parents[3] / "colab-maya" / "colab_maya.py")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise HerdError(
+        "Colab Maya adapter not found (~/.local/share/herd/colab-maya/colab_maya.py). "
+        "Re-run system/install.sh to install it.",
+        code=1,
+    )
+
+
+def run_colab_maya(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    script = resolve_colab_maya_script()
+    cmd = [sys.executable, str(script), *argv]
+    if capture:
+        return run_cmd(cmd, check=False, timeout=60)
+    proc = subprocess.run(cmd, text=True)
+    if proc.returncode != 0:
+        raise HerdError(f"colab-maya {' '.join(argv)} failed (exit {proc.returncode})", code=proc.returncode)
+    return subprocess.CompletedProcess(cmd, proc.returncode, "", "")
+
+
+def colab_session_status(session: str = "herd-g4") -> dict[str, Any]:
+    proc = run_colab_maya(["status", f"--session={session}", "--json"], capture=True)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise HerdError(proc.stderr.strip() or f"Failed to query Colab session '{session}'", code=1)
+    return json.loads(proc.stdout)
+
+
+def cmd_colab(args: argparse.Namespace) -> int:
+    action = args.colab_action
+    argv: list[str] = [action]
+    if action == "presets":
+        if args.json:
+            argv.append("--json")
+    elif action == "status":
+        argv.append(f"--session={args.session}")
+        if args.json:
+            argv.append("--json")
+    elif action == "env":
+        argv.extend([f"--session={args.session}", "--client", args.client])
+        if args.reveal:
+            argv.append("--reveal")
+    elif action == "start":
+        argv.extend(["--preset", args.preset, f"--session={args.session}"])
+        if args.port is not None:
+            argv.extend(["--port", str(args.port)])
+        if args.remote_port is not None:
+            argv.extend(["--remote-port", str(args.remote_port)])
+        if args.parallel is not None:
+            argv.extend(["--parallel", str(args.parallel)])
+        if args.context is not None:
+            argv.extend(["--context", str(args.context)])
+        if args.idle_mins is not None:
+            argv.extend(["--idle-mins", str(args.idle_mins)])
+        if args.uncensored:
+            argv.append("--uncensored")
+        if args.dflash2:
+            argv.append("--dflash2")
+        if args.wait:
+            argv.append("--wait")
+        if args.yes:
+            argv.append("--yes")
+        if args.json:
+            argv.append("--json")
+    elif action == "stop":
+        argv.append(f"--session={args.session}")
+        if args.stop_vm:
+            argv.append("--stop-vm")
+        if args.json:
+            argv.append("--json")
+    elif action == "tunnel":
+        argv.append(f"--session={args.session}")
+        if args.port is not None:
+            argv.extend(["--port", str(args.port)])
+        if args.remote_port is not None:
+            argv.extend(["--remote-port", str(args.remote_port)])
+    else:
+        raise HerdError(f"Unknown colab action: {action}", code=2)
+
+    proc = run_colab_maya(argv, capture=False)
+    return proc.returncode
+
+
+def dispatch_review_impl(
+    *,
+    cwd: Path,
+    ultra: bool,
+    base: str | None,
+    scope: str | None,
+    spec: str | None,
+    space_hint: str | None,
+    wait: bool,
+    timeout: int | None,
+    backend: str | None = None,
+    colab_session: str = "herd-g4",
+    colab_client: str = "claude",
+) -> None:
+    herd_dir = find_herd_root(cwd)
+    reviews_dir = herd_dir / "reviews"
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+
+    backend_override = (backend or "").strip().lower() or None
+
+    colab_state: dict[str, Any] | None = None
+    if backend_override == "colab":
+        colab_state = colab_session_status(colab_session)
+        if (
+            not colab_state.get("configured")
+            or not colab_state.get("server_ready")
+            or not colab_state.get("auth_enforced")
+        ):
+            raise HerdError(
+                f"Colab Maya session '{colab_session}' is not active/ready with Bearer auth enforced on loopback "
+                f"(never auto-spawning billable G4 VM). Start it explicitly first:\n"
+                f"  herd-ctl colab start --preset glm53-flash-l --session {colab_session}",
+                code=1,
+            )
+
+    terms = get_live_terminals()
+    cid, crole = caller_identity(terms)
+
+    reviewer_term: dict[str, Any] | None = None
+    if backend_override in ("gemini", "codex", "claude", "colab"):
+        try:
+            reviewer_term = resolve_role_terminal("reviewer", terms, space_hint=space_hint, cwd_hint=cwd)
+        except HerdError:
+            reviewer_term = None
+    else:
+        reviewer_term = resolve_role_terminal("reviewer", terms, space_hint=space_hint, cwd_hint=cwd)
+
+    panel4_model_label = (
+        (reviewer_term.get("labels", {}).get("herd.model", "") if reviewer_term else "")
+        or ROLE_META["reviewer"]["model"]
+    )
+    panel4_fg = " ".join(((reviewer_term.get("foreground") or {}) if reviewer_term else {}).get("argv") or []).lower()
+    panel4_app = (((reviewer_term.get("status") or {}) if reviewer_term else {}).get("app") or "").lower()
+    panel4_upper = panel4_model_label.upper()
+    is_codex_panel4 = bool(
+        reviewer_term
+        and (
+            panel4_app == "codex"
+            or "codex" in panel4_fg
+            or "TERRA" in panel4_upper
+            or "GPT-5.6" in panel4_upper
+        )
+    )
+    is_gemini_panel4 = bool(
+        reviewer_term
+        and ("GEMINI" in panel4_upper or "CARBON" in panel4_upper or "NEON" in panel4_upper)
+    )
+    panel4_is_ultra = bool(
+        reviewer_term and ("ULTRA" in panel4_upper or "OPUS" in panel4_upper or "XHIGH" in panel4_upper)
+    )
+
+    req_id, req_file = next_seq_file(reviews_dir, "REQ")
+    seq_num = req_id.split("-")[1]
+    rev_id = f"REV-{seq_num}"
+    rev_file = reviews_dir / f"{rev_id}.md"
+
+    g = git_info_safe(cwd, base)
+    effort_mode = "ultra" if ultra else "standard"
+    if backend_override == "colab":
+        mname = (colab_state or {}).get("model_name") or "glm53-flash-l"
+        requested_model = f"colab-maya ({mname})"
+    elif backend_override == "gemini":
+        requested_model = "gemini-4-neon-xhigh (Gemini XHigh Gate)" if ultra else "gemini-4-carbon-high (Gemini Carbon Fallback)"
+    elif backend_override == "codex":
+        requested_model = "gpt-5.6-terra (ULTRA)" if ultra else "gpt-5.6-terra (MAX)"
+    elif backend_override == "claude":
+        requested_model = "claude-opus-5-5-high (Opus Gate)" if ultra else "claude-sonnet-5-5-high (Claude Fallback)"
+    elif ultra:
+        requested_model = "gpt-5.6-terra (ULTRA)" if is_codex_panel4 else "claude-opus-5-5-high (Opus Gate)"
+    else:
+        requested_model = panel4_model_label
+
+    spec_ref = spec or (str(herd_dir / "BRIEF.md") if (herd_dir / "BRIEF.md").exists() else "(none provided)")
+    scope_text = scope or "Review uncommitted changes and/or specified ref for correctness, tests, security, and design."
+
+    spawn_bg = (
+        reviewer_term is None
+        or backend_override in ("gemini", "colab")
+        or (backend_override == "codex" and (not is_codex_panel4 or (ultra and not panel4_is_ultra)))
+        or (backend_override == "claude" and (is_codex_panel4 or is_gemini_panel4 or (ultra and not panel4_is_ultra)))
+        or (backend_override is None and ultra and not panel4_is_ultra)
+    )
+    template_name = ""
+    worker_name = ""
+    handoff_role = "reviewer"
+    if spawn_bg:
+        if backend_override == "colab":
+            template_name = "codex-colab-maya" if colab_client == "codex" else "claude-colab-maya"
+            worker_name = f"review-colab-{seq_num}"
+            handoff_role = "reviewer-colab"
+        elif backend_override == "gemini":
+            template_name = "gemini-reviewer-xhigh" if ultra else "gemini-reviewer-carbon"
+            worker_name = f"review-xhigh-{seq_num}" if ultra else f"review-gemini-{seq_num}"
+            handoff_role = "reviewer-xhigh" if ultra else "reviewer-gemini"
+        elif backend_override == "codex" or (backend_override is None and is_codex_panel4):
+            template_name = "codex-reviewer-ultra" if ultra else "codex-reviewer"
+            worker_name = f"review-ultra-{seq_num}" if ultra else f"review-codex-{seq_num}"
+            handoff_role = "reviewer-ultra" if ultra else "reviewer-codex"
+        else:
+            template_name = "claude-reviewer-opus" if ultra else "claude-reviewer"
+            worker_name = f"review-opus-{seq_num}" if ultra else f"review-claude-{seq_num}"
+            handoff_role = "reviewer-opus" if ultra else "reviewer-claude"
+
+    agent_flag = f" --agent {template_name}" if (spawn_bg and template_name) else ""
+    safe_cwd = redact_repo_path(cwd, cwd)
+    safe_spec_ref = redact_repo_path(spec_ref, cwd)
+    safe_rev_file = redact_repo_path(rev_file, cwd)
+    safe_scope_text = sanitize_herd_doc_text(scope_text, cwd)
+    brief = (
+        f"# Independent Review Request (`{req_id}` -> `{rev_id}`)\n\n"
+        f"- **Workspace**: `{safe_cwd}`\n"
+        f"- **Git Branch / HEAD**: `{g['branch']}` @ `{g['head']}`\n"
+        f"- **Base Ref**: `{base or 'HEAD (working tree + index)'}`\n"
+        f"- **Requested Model / Mode**: `{requested_model}`\n"
+        f"- **Spec / Brief**: `{safe_spec_ref}`\n"
+        f"- **Output Verdict File**: `{safe_rev_file}`\n\n"
+        f"## Review Scope\n{safe_scope_text}\n\n"
+        f"## Git Status Snapshot\n```text\n{g['status']}\n```\n\n"
+        f"## Git Diff Stat Snapshot\n```text\n{g['diff_stat']}\n```\n\n"
+        f"## Mandatory Independent Review Rules\n"
+        f"1. Activate skill `herd-reviewer`.\n"
+        f"2. Inspect recent repo history (`herd-ctl git-history --cwd {safe_cwd}`) and `.herd/MEMORY.md` if present.\n"
+        f"3. Read the actual diff and source files independently; run tests/checks (and `npx impeccable detect` for UI diffs) yourself.\n"
+        f"4. Do NOT edit project source files and do NOT implement Neon's features.\n"
+        f"5. Write findings ordered by severity (`P0`, `P1`, `P2`, `Nit`) and clear verdict (`APPROVE` | `CHANGES_REQUESTED` | `BLOCKED`) to `{safe_rev_file}`.\n"
+        f"6. Record your review in Git via `herd-ctl git-record --cwd {safe_cwd} --role reviewer{agent_flag} --task {rev_id} --verdict <VERDICT> --summary \"independent review {rev_id}\"`.\n"
+    )
+    req_file.write_text(brief, encoding="utf-8")
+
+    prompt = (
+        f"Independent review `{rev_id}` in `{cwd}` (mode: {effort_mode.upper()}, model: {requested_model}).\n"
+        f"Activate skill `herd-reviewer`, read `{req_file}`, inspect diffs/code/tests/security/design independently, "
+        f"do NOT edit project code, write your structured verdict to `{rev_file}`, and record in Git (`herd-ctl git-record --role reviewer`)."
+    )
+
+    if spawn_bg:
+        if handoff_role in ("reviewer-ultra", "reviewer-codex") or (
+            handoff_role == "reviewer-colab" and colab_client == "codex"
+        ):
+            ensure_codex_trusted(cwd)
+        if backend_override == "colab":
+            act_res = run_colab_maya(["set-active-session", f"--session={colab_session}"], capture=True)
+            if act_res.returncode != 0:
+                raise HerdError(
+                    act_res.stderr.strip() or f"Failed to select active Colab session '{colab_session}'",
+                    code=1,
+                )
+        proto_line = (
+            "[SYNC WAIT PROTOCOL: The caller is waiting synchronously via hc wait. "
+            "Do NOT run hc send back to the caller; write your output artifact, run herd-ctl git-record, "
+            "and end your turn with a concise summary.]"
+            if wait
+            else (
+                f"[REPLY PROTOCOL: When done or blocked, write `{rev_file}` and run: "
+                f"hc send {cid} \"<{rev_id} verdict + {rev_file}>\"]"
+            )
+        )
+        full_prompt = (
+            f"[HERD HANDOFF | from={cid} ({crole}) -> to={worker_name} ({handoff_role})]\n"
+            f"{prompt}\n"
+            f"{proto_line}"
+        )
+        run_res = hc_json(
+            ["run", "--bg", "--name", worker_name, "--cwd", str(cwd), template_name, full_prompt]
+        )
+        fm = run_res.get("first_message") or {}
+        if fm and fm.get("sent") is False:
+            raise HerdError(
+                f"Started {worker_name} ({run_res.get('address')}), but first message was not sent ({fm.get('reason')}). "
+                f"Inspect with 'hc read {worker_name}'.",
+                code=1,
+            )
+        print(f"Dispatched {handoff_role.upper()} review {rev_id} -> spawned {worker_name} ({run_res.get('address')}) | brief={req_file} | output={rev_file}")
+        if wait:
+            hc_wait_timeout = timeout if timeout is not None else 420
+            wait_cmd = ["hc", "wait", worker_name, "--timeout", str(hc_wait_timeout)]
+            wproc = run_cmd(wait_cmd, check=False, timeout=hc_wait_timeout + 60)
+            if wproc.stdout.strip():
+                print(wproc.stdout.strip())
+            wait_done = wproc.returncode == 0
+            if wait_done and wproc.stdout.strip():
+                try:
+                    wdata = json.loads(wproc.stdout)
+                    if isinstance(wdata, dict) and (wdata.get("reason") == "timeout" or wdata.get("ended") is False):
+                        wait_done = False
+                except Exception:
+                    if (
+                        '"reason":"timeout"' in wproc.stdout
+                        or '"ended":false' in wproc.stdout
+                        or '"reason": "timeout"' in wproc.stdout
+                    ):
+                        wait_done = False
+            if wait_done:
+                run_cmd(["hc", "kill", worker_name], check=False, timeout=15)
+                run_cmd(["hc", "rm", worker_name], check=False, timeout=15)
+        return
+
+    assert reviewer_term is not None
+    send_to_terminal(
+        reviewer_term["address"],
+        "reviewer",
+        prompt,
+        caller_id=cid,
+        caller_role=crole,
+        wait=wait,
+        timeout=timeout,
+    )
+    print(f"Dispatched {effort_mode.upper()} review {rev_id} -> reviewer ({reviewer_term['address']}) | brief={req_file} | output={rev_file}")
+
+
+def cmd_dispatch_review(args: argparse.Namespace) -> int:
+    dispatch_review_impl(
+        cwd=Path(args.cwd).resolve(),
+        ultra=args.ultra,
+        base=args.base,
+        scope=args.scope,
+        spec=args.spec,
+        space_hint=args.space,
+        wait=args.wait,
+        timeout=args.timeout,
+        backend=args.backend,
+        colab_session=getattr(args, "colab_session", "herd-g4"),
+        colab_client=getattr(args, "colab_client", "claude"),
+    )
+    return 0
+
+
+def ensure_codex_trusted(folder: Path) -> None:
+    """Idempotently ensure Codex trusts <folder> so non-interactive reviewer panels never block on trust prompts."""
+    if not CODEX_CONFIG_FILE.is_file():
+        return
+    resolved = str(folder.resolve())
+    raw = CODEX_CONFIG_FILE.read_text(encoding="utf-8")
+    try:
+        parsed = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
+        raise HerdError(f"Invalid TOML in {CODEX_CONFIG_FILE}: {exc}", code=1) from exc
+    if resolved in (parsed.get("projects") or {}):
+        return
+    section = f"\n[projects.{json.dumps(resolved)}]\ntrust_level = \"trusted\"\n"
+    updated = raw.rstrip() + "\n" + section
+    try:
+        tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise HerdError(f"Generated invalid TOML for {CODEX_CONFIG_FILE}: {exc}", code=1) from exc
+    tmp = CODEX_CONFIG_FILE.with_suffix(".toml.tmp")
+    tmp.write_text(updated, encoding="utf-8")
+    tmp.replace(CODEX_CONFIG_FILE)
+
+
+def wait_until_idle(addrs: list[str], *, timeout_s: int = 25) -> None:
+    deadline = time.monotonic() + timeout_s
+    pending = set(addrs)
+    while pending and time.monotonic() < deadline:
+        for addr in list(pending):
+            try:
+                info = hc_json(["get", addr])
+                state = (info.get("status") or {}).get("state")
+                if state == "idle":
+                    pending.discard(addr)
+                elif state == "blocked":
+                    print(f"Warning: {addr} entered 'blocked' during startup; check 'hc read {addr}'.", file=sys.stderr)
+                    pending.discard(addr)
+            except Exception:
+                pass
+        if pending:
+            time.sleep(0.5)
+    if pending:
+        print(f"Warning: timed out waiting for idle startup on: {', '.join(sorted(pending))}", file=sys.stderr)
+
+
+def resolve_reviewer_backend(explicit: str | None = None, cfg_path: Path | None = None) -> str:
+    val = (explicit or "").strip().lower()
+    if not val:
+        try:
+            pol = load_scheduler_config(cfg_path or DEFAULT_SCHEDULER_CONFIG).get("policy") or {}
+        except Exception:
+            pol = {}
+        val = str(pol.get("reviewer_backend") or "claude").strip().lower()
+    if val not in ("claude", "codex", "gemini"):
+        raise HerdError(f"Invalid reviewer backend '{val}'. Expected claude, codex, or gemini.", code=2)
+    return val
+
+
+def bootstrap_space(
+    *,
+    folder: Path,
+    space_name: str | None,
+    tab_name: str,
+    ultra: bool,
+    reviewer_backend: str | None = None,
+    no_init: bool = False,
+    show_changes: bool = False,
+) -> None:
+    if not shutil.which("herdr-app"):
+        raise HerdError("herdr-app is not installed in PATH.", code=1)
+
+    folder = folder.resolve()
+    if not no_init:
+        init_project(folder, no_git=False)
+
+    backend = resolve_reviewer_backend(reviewer_backend)
+    space_label = space_name or folder.name or "Herd"
+
+    if backend == "codex":
+        ensure_codex_trusted(folder)
+        reviewer_args = [
+            "codex",
+            "--no-daemon",
+            "-p",
+            "reviewer-ultra" if ultra else "reviewer",
+            "-a",
+            "never",
+            "-s",
+            "workspace-write",
+        ]
+        vault_dir = resolve_obsidian_vault()
+        if vault_dir.is_dir():
+            reviewer_args.extend(["--add-dir", str(vault_dir)])
+        reviewer_model_label = "GPT-5.6 Terra (ULTRA)" if ultra else "GPT-5.6 Terra (MAX)"
+    elif backend == "gemini":
+        reviewer_args = ["agy", "--model", "gemini-4-neon-xhigh", "--mode", "auto"]
+        reviewer_model_label = "Gemini 4 Neon (XHigh)"
+    else:
+        reviewer_args = [
+            "agy",
+            "--model",
+            "claude-opus-5-5-high" if ultra else "claude-sonnet-5-5-high",
+            "--mode",
+            "auto",
+        ]
+        reviewer_model_label = "Claude Opus 5.5 (High)" if ultra else "Claude Sonnet 5.5 (High)"
+
+    def all_panes_in_tab(app_data: dict[str, Any], tab_id: str | None = None) -> list[dict[str, Any]]:
+        for sp in app_data.get("spaces", []):
+            if tab_id is None and not sp.get("active"):
+                continue
+            for tb in sp.get("tabs", []):
+                if (tab_id and tb.get("id") == tab_id) or (tab_id is None and tb.get("active")):
+                    return tb.get("terminals", [])
+        return []
+
+    run_cmd(
+        [
+            "herdr-app",
+            "do",
+            "space.new",
+            json.dumps(
+                {
+                    "name": space_label,
+                    "folder": str(folder),
+                    "tab": tab_name,
+                    "argv": ["agy", "--model", "gemini-pro-orchestrator-neon", "--mode", "auto"],
+                }
+            ),
+        ]
+    )
+    time.sleep(0.5)
+    app_data = json.loads(run_cmd(["herdr-app", "ls"]).stdout)
+    active_sp = next((s for s in app_data.get("spaces", []) if s.get("active")), None)
+    if not active_sp:
+        raise HerdError("Could not find newly created active space in herdr-app ls.")
+    active_tab = next((t for t in active_sp.get("tabs", []) if t.get("active")), None)
+    if not active_tab or not active_tab.get("terminals"):
+        raise HerdError("Could not find initial pane in newly created space.")
+
+    tab_id = active_tab["id"]
+    p1 = active_tab["terminals"][0]
+    known_panes = {p1["pane"]}
+
+    def split_and_find(pane_id: str, direction: str, argv: list[str]) -> dict[str, Any]:
+        run_cmd(
+            [
+                "herdr-app",
+                "do",
+                "pane.split",
+                json.dumps({"pane": pane_id, "direction": direction, "argv": argv}),
+            ]
+        )
+        time.sleep(0.4)
+        cur = json.loads(run_cmd(["herdr-app", "ls"]).stdout)
+        for item in all_panes_in_tab(cur, tab_id):
+            if item["pane"] not in known_panes:
+                known_panes.add(item["pane"])
+                return item
+        raise HerdError(f"Split {direction} from {pane_id} did not produce a new pane.")
+
+    # Top-Right: Panel 2 (Architect / Gemini 4 Carbon High)
+    p2 = split_and_find(p1["pane"], "right", ["agy", "--model", "gemini-4-carbon-high", "--mode", "auto"])
+    # Bottom-Left: Panel 3 (Executor / Gemini 4 Hydrogen XHigh)
+    p3 = split_and_find(p1["pane"], "down", ["agy", "--model", "gemini-4-hydrogen-xhigh", "--mode", "auto"])
+    # Bottom-Right: Panel 4 (Independent Reviewer / Claude Sonnet/Opus 5.5 or Codex/Gemini)
+    p4 = split_and_find(p2["pane"], "down", reviewer_args)
+
+    apply_role_labels(p1["terminal"], "orchestrator")
+    apply_role_labels(p2["terminal"], "architect")
+    apply_role_labels(p3["terminal"], "executor")
+    apply_role_labels(
+        p4["terminal"],
+        "reviewer",
+        model_override=reviewer_model_label,
+    )
+    run_cmd(["herdr-app", "do", "pane.focus", json.dumps({"pane": p1["pane"]})], check=False)
+    if show_changes:
+        run_cmd(["herdr-app", "do", "layout.show", json.dumps({"id": "panel"})], check=False)
+        run_cmd(["herdr-app", "do", "layout.select", json.dumps({"stack": "panel-body", "child": "changes"})], check=False)
+
+    wait_until_idle([p1["terminal"], p2["terminal"], p3["terminal"], p4["terminal"]], timeout_s=25)
+
+    print(f"Bootstrapped 2x2 Herd space '{space_label}' ({folder}):")
+    print(f"  Panel 1 (Orchestrator / Neon):      {p1['terminal']} ({p1['pane']})")
+    print(f"  Panel 2 (Architect / Carbon High):  {p2['terminal']} ({p2['pane']})")
+    print(f"  Panel 3 (Executor / Hydrogen):      {p3['terminal']} ({p3['pane']})")
+    print(f"  Panel 4 (Reviewer / {reviewer_model_label}): {p4['terminal']} ({p4['pane']})")
+
+
+def cmd_bootstrap(args: argparse.Namespace) -> int:
+    folder = Path(args.folder).resolve()
+    if args.worktree:
+        top, main_repo, repo_name = resolve_git_main_repo(folder)
+        dest = worktrees_root_dir() / repo_name / branch_slug(args.worktree)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        exists = run_cmd(
+            ["git", "-C", str(main_repo), "show-ref", "--verify", "--quiet", f"refs/heads/{args.worktree}"],
+            check=False,
+        ).returncode == 0
+        if exists:
+            run_cmd(["git", "-C", str(top), "worktree", "add", str(dest), args.worktree], timeout=120)
+        else:
+            run_cmd(["git", "-C", str(top), "worktree", "add", "-b", args.worktree, str(dest), "HEAD"], timeout=120)
+        bootstrap_space(
+            folder=dest,
+            space_name=args.space or f"{repo_name}/{args.worktree}",
+            tab_name=args.tab,
+            ultra=args.ultra,
+            reviewer_backend=args.reviewer_backend,
+            no_init=args.no_init,
+            show_changes=args.show_changes,
+        )
+        return 0
+
+    bootstrap_space(
+        folder=folder,
+        space_name=args.space,
+        tab_name=args.tab,
+        ultra=args.ultra,
+        reviewer_backend=args.reviewer_backend,
+        no_init=args.no_init,
+        show_changes=args.show_changes,
+    )
+    return 0
+
+
+def resolve_obsidian_vault(explicit_vault: str | None = None) -> Path:
+    if explicit_vault:
+        return Path(os.path.expanduser(explicit_vault)).resolve()
+    env_vault = os.environ.get("HERD_OBSIDIAN_VAULT", "").strip()
+    if env_vault:
+        return Path(os.path.expanduser(env_vault)).resolve()
+    if OBSIDIAN_CONFIG_FILE.is_file():
+        try:
+            data = json.loads(OBSIDIAN_CONFIG_FILE.read_text(encoding="utf-8"))
+            vaults = list((data.get("vaults") or {}).values())
+            if vaults:
+                open_vaults = [v for v in vaults if v.get("open") and v.get("path")]
+                chosen = max(open_vaults or vaults, key=lambda v: int(v.get("ts") or 0))
+                if chosen.get("path"):
+                    return Path(chosen["path"]).resolve()
+        except Exception:
+            pass
+    return (Path.home() / "Documents" / "Obsidian Vault").resolve()
+
+
+def sanitize_project_name(raw_name: str) -> str:
+    return _safe_slug(raw_name, "project")
+
+
+def resolve_project_root(cwd: Path) -> Path:
+    resolved = cwd.resolve()
+    if is_home_dir(resolved):
+        raise HerdError("Refusing memory/graph operation directly on $HOME.", code=2)
+    if not resolved.is_dir():
+        raise HerdError(f"Directory does not exist: {resolved}", code=2)
+    top_proc = run_cmd(["git", "-C", str(resolved), "rev-parse", "--show-toplevel"], check=False)
+    if top_proc.returncode == 0 and top_proc.stdout.strip():
+        top = Path(top_proc.stdout.strip()).resolve()
+        if not is_home_dir(top):
+            return top
+    return resolved
+
+
+def graphify_binary() -> str:
+    graphify_bin = shutil.which("graphify") or str(Path.home() / ".local" / "bin" / "graphify")
+    if not Path(graphify_bin).exists():
+        raise HerdError("graphify CLI not found. Install with: uv tool install graphifyy", code=1)
+    return graphify_bin
+
+
+def parse_frontmatter(text: str) -> dict[str, str]:
+    if not text.startswith("---"):
+        return {}
+    lines = text.splitlines()
+    if len(lines) < 3 or lines[0].strip() != "---":
+        return {}
+    props: dict[str, str] = {}
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if ":" not in line or line.startswith((" ", "\t", "-")):
+            continue
+        k, v = line.split(":", 1)
+        val = v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            if val[0] == '"':
+                try:
+                    val = json.loads(val)
+                except Exception:
+                    val = val[1:-1]
+            else:
+                val = val[1:-1]
+        props[k.strip()] = val
+    return props
+
+
+def yaml_scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def replace_marked_block(text: str, marker: str, body: str) -> str:
+    start_tag = f"<!-- HERD:{marker}:START -->"
+    end_tag = f"<!-- HERD:{marker}:END -->"
+    replacement = f"{start_tag}\n{body.rstrip()}\n{end_tag}"
+    pattern = re.compile(rf"{re.escape(start_tag)}.*?{re.escape(end_tag)}", re.DOTALL)
+    if pattern.search(text):
+        return pattern.sub(lambda _: replacement, text, count=1)
+    manual_tag = "<!-- HERD:MANUAL:START -->"
+    if manual_tag in text:
+        head, tail = text.split(manual_tag, 1)
+        return f"{head.rstrip()}\n\n{replacement}\n\n{manual_tag}{tail}"
+    return f"{text.rstrip()}\n\n{replacement}\n"
+
+
+def read_meaningful_lines(path: Path, max_lines: int = 8) -> list[str]:
+    if not path.is_file():
+        return []
+    out: list[str] = []
+    in_fm = False
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for idx, raw in enumerate(lines):
+        s = raw.strip()
+        if idx == 0 and s == "---":
+            in_fm = True
+            continue
+        if in_fm:
+            if s == "---":
+                in_fm = False
+            continue
+        if not s or s.startswith("<!--") or s.endswith("-->"):
+            continue
+        if set(s) <= {"-", "|", ":", " "}:
+            continue
+        if s.startswith("_Write ") or s.startswith("<") and s.endswith(">"):
+            continue
+        out.append(s[:180])
+        if len(out) >= max_lines:
+            break
+    return out
+
+
+def run_graphify_obsidian(
+    src_dir: Path,
+    *,
+    vault_dir: Path,
+    proj_name: str,
+    with_html: bool = False,
+    register_global: bool = True,
+) -> dict[str, Any]:
+    gbin = graphify_binary()
+    dest_dir = vault_dir / "99 - Code Graphs" / proj_name
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    meta_file = dest_dir / ".herd-graph-meta.json"
+
+    with tempfile.TemporaryDirectory(prefix="herd-graphify-") as tmp_str:
+        tmp_out = Path(tmp_str)
+        ext_proc = run_cmd(
+            [
+                gbin,
+                "extract",
+                str(src_dir),
+                "--code-only",
+                "--exclude",
+                "*.d.ts",
+                "--exclude",
+                "*.min.js",
+                "--exclude",
+                "*.map",
+                "--out",
+                str(tmp_out),
+                "--force",
+            ],
+            check=False,
+            timeout=300,
+        )
+        out_root = tmp_out / "graphify-out"
+        graph_json = out_root / "graph.json"
+        if not graph_json.is_file():
+            detail = (ext_proc.stderr or ext_proc.stdout or "").strip()
+            if ext_proc.returncode == 0 or "no code" in detail.lower() or "0 files" in detail.lower():
+                info = {
+                    "nodes": 0,
+                    "edges": 0,
+                    "note_count": 0,
+                    "global_added": False,
+                    "empty": True,
+                    "dest_dir": str(dest_dir),
+                    "synced_at": dt.date.today().isoformat(),
+                }
+                meta_file.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+                return info
+            raise HerdError(f"graphify extract failed for {src_dir}: {detail or f'exit {ext_proc.returncode}'}", code=1)
+
+        try:
+            gdata = json.loads(graph_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise HerdError(f"Failed parsing {graph_json}: {exc}", code=1) from exc
+        nodes_count = len(gdata.get("nodes") or [])
+        edges_count = len(gdata.get("links") or gdata.get("edges") or [])
+
+        cluster_cmd = [gbin, "cluster-only", str(tmp_out), "--no-label"]
+        if not with_html:
+            cluster_cmd.append("--no-viz")
+        run_cmd(cluster_cmd, check=False, timeout=120)
+
+        # Stage obsidian/graph export inside tmp_out first so failed exports never wipe dest_dir.
+        stage_dir = tmp_out / "obsidian-stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        run_cmd(
+            [gbin, "export", "obsidian", "--graph", str(graph_json), "--dir", str(stage_dir)],
+            timeout=120,
+        )
+        nested_obsidian = stage_dir / ".obsidian"
+        if nested_obsidian.exists():
+            shutil.rmtree(nested_obsidian)
+        if not any(stage_dir.glob("*.md")):
+            raise HerdError(f"graphify export obsidian produced zero notes for {proj_name}.", code=1)
+
+        report_src = out_root / "GRAPH_REPORT.md"
+        if report_src.is_file():
+            shutil.copy2(report_src, stage_dir / "GRAPH_REPORT.md")
+        if with_html:
+            html_src = out_root / "graph.html"
+            if not html_src.is_file():
+                run_cmd([gbin, "export", "html", "--graph", str(graph_json)], check=False, timeout=120)
+            if html_src.is_file():
+                shutil.copy2(html_src, stage_dir / "graph.html")
+
+        for stale in list(dest_dir.glob("*.md")) + list(dest_dir.glob("*.canvas")):
+            if stale.is_file():
+                stale.unlink()
+        stale_html = dest_dir / "graph.html"
+        if stale_html.is_file():
+            stale_html.unlink()
+        for staged in stage_dir.iterdir():
+            target_path = dest_dir / staged.name
+            if target_path.is_dir():
+                shutil.rmtree(target_path)
+            elif target_path.exists():
+                target_path.unlink()
+            shutil.move(str(staged), str(target_path))
+
+        global_added = False
+        if register_global and nodes_count > 0:
+            g_proc = run_cmd([gbin, "global", "add", str(graph_json), "--as", proj_name], check=False, timeout=120)
+            global_added = g_proc.returncode == 0
+            if not global_added:
+                detail = (g_proc.stderr or g_proc.stdout or "").strip()
+                print(f"Warning: graphify global add failed for '{proj_name}': {detail}", file=sys.stderr)
+
+    note_count = sum(1 for p in dest_dir.glob("*.md"))
+    info = {
+        "nodes": nodes_count,
+        "edges": edges_count,
+        "note_count": note_count,
+        "global_added": global_added,
+        "empty": False,
+        "dest_dir": str(dest_dir),
+        "synced_at": dt.date.today().isoformat(),
+    }
+    meta_file.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    return info
+
+
+def extract_god_nodes(report_path: Path, max_items: int = 6) -> list[str]:
+    if not report_path.is_file():
+        return []
+    lines = report_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    items: list[str] = []
+    capture = False
+    for raw in lines:
+        s = raw.strip()
+        if s.lower().startswith("## god nodes") or s.lower().startswith("### god nodes"):
+            capture = True
+            continue
+        if capture and s.startswith("## "):
+            break
+        if capture and (s.startswith("- ") or s.startswith("* ") or re.match(r"^\d+\.\s+", s)):
+            items.append(s)
+            if len(items) >= max_items:
+                break
+    return items
+
+
+def collect_project_context(proj_root: Path, vault_dir: Path, proj_name: str, graph_info: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Collect read-only repository, Git, .herd/, and cached Graphify metadata."""
+    is_git = git_is_repo(proj_root)
+    branch = "-"
+    dirty_count = 0
+    remote_url = ""
+    commits: list[dict[str, str]] = []
+    last_role = "-"
+    last_verdict = "-"
+
+    if is_git:
+        b_proc = run_cmd(["git", "-C", str(proj_root), "rev-parse", "--abbrev-ref", "HEAD"], check=False)
+        if b_proc.returncode == 0 and b_proc.stdout.strip():
+            branch = b_proc.stdout.strip()
+        s_proc = run_cmd(["git", "-C", str(proj_root), "status", "--porcelain"], check=False)
+        if s_proc.returncode == 0:
+            dirty_count = len([ln for ln in s_proc.stdout.splitlines() if ln.strip()])
+        r_proc = run_cmd(["git", "-C", str(proj_root), "remote", "get-url", "origin"], check=False)
+        if r_proc.returncode == 0:
+            remote_url = r_proc.stdout.strip()
+        log_proc = run_cmd(
+            [
+                "git",
+                "-C",
+                str(proj_root),
+                "log",
+                "-n5",
+                "--date=short",
+                "--format=%h\t%ad\t%s\t%(trailers:key=Herd-Role,valueonly,separator=/)\t%(trailers:key=Herd-Verdict,valueonly,separator=/)",
+            ],
+            check=False,
+        )
+        if log_proc.returncode == 0 and log_proc.stdout.strip():
+            for line in log_proc.stdout.splitlines():
+                parts = line.split("\t")
+                sha = parts[0] if len(parts) > 0 else "-"
+                date = parts[1] if len(parts) > 1 else "-"
+                subj = parts[2] if len(parts) > 2 else ""
+                role = (parts[3] if len(parts) > 3 else "").strip() or "-"
+                verdict = (parts[4] if len(parts) > 4 else "").strip() or "-"
+                commits.append({"sha": sha, "date": date, "subject": subj, "role": role, "verdict": verdict})
+                if last_role == "-" and role != "-":
+                    last_role = role
+                if last_verdict == "-" and verdict != "-":
+                    last_verdict = verdict
+
+    herd_dir = proj_root / ".herd"
+    has_herd = herd_dir.is_dir()
+    brief_lines = read_meaningful_lines(herd_dir / "BRIEF.md", 6) if has_herd else []
+    plan_lines = read_meaningful_lines(herd_dir / "PLAN.md", 8) if has_herd else []
+    state_lines = read_meaningful_lines(herd_dir / "STATE.md", 6) if has_herd else []
+    memory_lines = read_meaningful_lines(herd_dir / "MEMORY.md", 8) if has_herd else []
+    intake_lines = read_meaningful_lines(herd_dir / "INTAKE.md", 8) if has_herd else []
+    latest_rev = latest_md_file(herd_dir / "reviews", "REV-*.md") if has_herd else None
+    latest_arch = latest_md_file(herd_dir / "arch", "*.md") if has_herd else None
+
+    pkg_summary = ""
+    pkg_json = proj_root / "package.json"
+    if pkg_json.is_file():
+        try:
+            pdata = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+            deps = sorted(list((pdata.get("dependencies") or {}).keys())[:6])
+            desc = pdata.get("description") or ""
+            pkg_summary = f"Node/JS `{pdata.get('name', proj_name)}`" + (f" — {desc}" if desc else "")
+            if deps:
+                pkg_summary += f" (deps: {', '.join(deps)})"
+        except Exception:
+            pkg_summary = "Node/JS (`package.json`)"
+    elif (proj_root / "pyproject.toml").is_file():
+        pkg_summary = "Python (`pyproject.toml`)"
+    elif (proj_root / "Cargo.toml").is_file():
+        pkg_summary = "Rust (`Cargo.toml`)"
+
+    readme_lines = read_meaningful_lines(proj_root / "README.md", 6)
+    design_doc = proj_root / "DESIGN.md"
+    product_doc = proj_root / "PRODUCT.md"
+
+    graph_dir = vault_dir / "99 - Code Graphs" / proj_name
+    meta_file = graph_dir / ".herd-graph-meta.json"
+    if graph_info is None and meta_file.is_file():
+        try:
+            graph_info = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            graph_info = None
+    graph_info = graph_info or {}
+
+    return {
+        "proj_name": proj_name,
+        "repo_path": str(proj_root),
+        "is_git": is_git,
+        "branch": branch,
+        "dirty_count": dirty_count,
+        "remote_url": remote_url,
+        "commits": commits,
+        "last_role": last_role,
+        "last_verdict": last_verdict,
+        "has_herd": has_herd,
+        "status": "active" if (has_herd or dirty_count > 0) else "indexed",
+        "brief_lines": brief_lines,
+        "plan_lines": plan_lines,
+        "state_lines": state_lines,
+        "memory_lines": memory_lines,
+        "intake_lines": intake_lines,
+        "latest_rev": latest_rev,
+        "latest_arch": latest_arch,
+        "pkg_summary": pkg_summary,
+        "readme_lines": readme_lines,
+        "has_design_doc": design_doc.is_file(),
+        "has_product_doc": product_doc.is_file(),
+        "graph_nodes": int(graph_info.get("nodes") or 0),
+        "graph_edges": int(graph_info.get("edges") or 0),
+        "graph_note_count": int(graph_info.get("note_count") or 0),
+        "has_graph_report": (graph_dir / "GRAPH_REPORT.md").is_file(),
+        "has_graph_canvas": (graph_dir / "graph.canvas").is_file(),
+        "god_nodes": extract_god_nodes(graph_dir / "GRAPH_REPORT.md"),
+        "updated": dt.date.today().isoformat(),
+    }
+
+
+def render_project_hub(ctx: dict[str, Any], existing_text: str | None) -> str:
+    proj = ctx["proj_name"]
+    fm = "\n".join(
+        [
+            "---",
+            f"title: {yaml_scalar(proj)}",
+            'type: "project"',
+            f"project: {yaml_scalar(proj)}",
+            f"status: {yaml_scalar(ctx['status'])}",
+            f"repo_path: {yaml_scalar(ctx['repo_path'])}",
+            f"git_branch: {yaml_scalar(ctx['branch'])}",
+            f"last_role: {yaml_scalar(ctx['last_role'])}",
+            f"last_verdict: {yaml_scalar(ctx['last_verdict'])}",
+            f"graph_nodes: {ctx['graph_nodes']}",
+            f"graph_edges: {ctx['graph_edges']}",
+            f"updated: {yaml_scalar(ctx['updated'])}",
+            "tags:",
+            "  - project",
+            "  - herd",
+            "---",
+        ]
+    )
+
+    links = ["[[00 - Studio HQ|Studio HQ]]", "[[Projects.base|Projects Base]]"]
+    if ctx["has_graph_report"]:
+        links.append(f"[[99 - Code Graphs/{proj}/GRAPH_REPORT|Code Graph Report]]")
+    if ctx["has_graph_canvas"]:
+        links.append(f"[[99 - Code Graphs/{proj}/graph.canvas|Code Graph Canvas]]")
+
+    sync_lines = [
+        f"- **Navigation**: {' · '.join(links)}",
+        f"- **Repository**: `{ctx['repo_path']}` (branch: `{ctx['branch']}`, dirty: `{ctx['dirty_count']}`)",
+    ]
+    if ctx["remote_url"]:
+        sync_lines.append(f"- **Remote**: `{ctx['remote_url']}`")
+    if ctx["pkg_summary"]:
+        sync_lines.append(f"- **Stack**: {ctx['pkg_summary']}")
+    if ctx["has_design_doc"] or ctx["has_product_doc"]:
+        docs = [d for d, ok in (("PRODUCT.md", ctx["has_product_doc"]), ("DESIGN.md", ctx["has_design_doc"])) if ok]
+        sync_lines.append(f"- **Spec Docs**: {', '.join(f'`{d}`' for d in docs)}")
+    sync_lines.append(
+        f"- **Herd State**: `.herd/`={'present' if ctx['has_herd'] else 'not initialized'} · "
+        f"last role: `{ctx['last_role']}` · last verdict: `{ctx['last_verdict']}`"
+    )
+    sync_lines.append(
+        f"- **Knowledge Graph**: `{ctx['graph_nodes']}` nodes · `{ctx['graph_edges']}` edges "
+        f"({ctx['graph_note_count']} exported notes)"
+    )
+
+    if ctx["commits"]:
+        sync_lines.extend(["", "### Recent Git / Herd History", "", "| SHA | Date | Role | Verdict | Summary |", "|---|---|---|---|---|"])
+        for c in ctx["commits"]:
+            subj = c["subject"].replace("|", "\\|")
+            sync_lines.append(f"| `{c['sha']}` | {c['date']} | `{c['role']}` | `{c['verdict']}` | {subj} |")
+
+    if ctx["latest_rev"] is not None:
+        rev_excerpt = read_meaningful_lines(ctx["latest_rev"], 6)
+        sync_lines.extend(["", f"### Latest Panel 4 Review (`{ctx['latest_rev'].name}`)", ""])
+        sync_lines.extend(f"> {ln}" for ln in rev_excerpt)
+
+    if ctx["latest_arch"] is not None:
+        arch_excerpt = read_meaningful_lines(ctx["latest_arch"], 5)
+        sync_lines.extend(["", f"### Latest Panel 2 Architect Note (`{ctx['latest_arch'].name}`)", ""])
+        sync_lines.extend(f"- {ln}" for ln in arch_excerpt)
+
+    if ctx["brief_lines"] or ctx["plan_lines"] or ctx["memory_lines"] or ctx["intake_lines"]:
+        sync_lines.extend(["", "### Synchronized `.herd/` Highlights", ""])
+        for label, group in (
+            ("Brief", ctx["brief_lines"]),
+            ("Plan", ctx["plan_lines"]),
+            ("Memory", ctx["memory_lines"]),
+            ("Intake", ctx["intake_lines"]),
+        ):
+            if group:
+                sync_lines.append(f"- **{label}**:")
+                sync_lines.extend(f"  - {ln}" for ln in group[:4])
+    elif ctx["readme_lines"]:
+        sync_lines.extend(["", "### README Overview", ""])
+        sync_lines.extend(f"- {ln}" for ln in ctx["readme_lines"][:5])
+
+    if ctx["god_nodes"]:
+        sync_lines.extend(["", "### Architectural Hubs (Graphify God Nodes)", ""])
+        sync_lines.extend(ctx["god_nodes"])
+
+    sync_block = f"<!-- HERD:SYNC:START -->\n" + "\n".join(sync_lines).rstrip() + "\n<!-- HERD:SYNC:END -->"
+
+    manual_block = (
+        "<!-- HERD:MANUAL:START -->\n"
+        "## Manual Notes & Context\n\n"
+        "_Write custom product thoughts, links, and design notes below this marker; "
+        "`herd-ctl memory sync` preserves everything here._\n"
+        "<!-- HERD:MANUAL:END -->"
+    )
+    if existing_text and "<!-- HERD:MANUAL:START -->" in existing_text:
+        manual_block = "<!-- HERD:MANUAL:START -->" + existing_text.split("<!-- HERD:MANUAL:START -->", 1)[1].rstrip()
+
+    return f"{fm}\n\n# {proj}\n\n## Synchronized Herd State\n\n{sync_block}\n\n{manual_block}\n"
+
+
+def refresh_studio_hq(vault_dir: Path) -> None:
+    hq_path = vault_dir / "00 - Studio HQ.md"
+    if not hq_path.is_file():
+        return
+    projects_dir = vault_dir / "02 - Projects"
+    rows: list[dict[str, str]] = []
+    if projects_dir.is_dir():
+        for hub in sorted(projects_dir.glob("*/*.md")):
+            if hub.stem != hub.parent.name:
+                continue
+            props = parse_frontmatter(hub.read_text(encoding="utf-8", errors="replace"))
+            if props.get("type") != "project":
+                continue
+            name = props.get("project") or hub.stem
+            rows.append(
+                {
+                    "name": name,
+                    "status": props.get("status") or "-",
+                    "branch": props.get("git_branch") or "-",
+                    "role": props.get("last_role") or "-",
+                    "verdict": props.get("last_verdict") or "-",
+                    "nodes": props.get("graph_nodes") or "0",
+                    "edges": props.get("graph_edges") or "0",
+                    "updated": props.get("updated") or "-",
+                }
+            )
+    if not rows:
+        body = "_No synchronized Herd projects yet. Run `herd-ctl memory sync --cwd \"<repo>\" --with-graph` to populate._"
+    else:
+        rows.sort(key=lambda r: (r["updated"], r["name"]), reverse=True)
+        lines = [
+            "| Project | Status | Branch | Last Role | Verdict | Nodes | Edges | Updated |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for r in rows:
+            n = r["name"]
+            link = f"[[02 - Projects/{n}/{n}\\|{n}]]"
+            lines.append(
+                f"| {link} | `{r['status']}` | `{r['branch']}` | `{r['role']}` | `{r['verdict']}` | {r['nodes']} | {r['edges']} | {r['updated']} |"
+            )
+        body = "\n".join(lines)
+    updated_hq = replace_marked_block(hq_path.read_text(encoding="utf-8"), "PROJECTS", body)
+    hq_path.write_text(updated_hq, encoding="utf-8")
+
+
+def memory_sync_project(
+    cwd: Path,
+    *,
+    vault_dir: Path | None = None,
+    name: str | None = None,
+    with_graph: bool = False,
+    with_html: bool = False,
+    register_global: bool = True,
+    quiet: bool = False,
+) -> dict[str, Any]:
+    resolved_vault = (vault_dir or resolve_obsidian_vault()).resolve()
+    proj_root = resolve_project_root(cwd)
+    if proj_root == resolved_vault or resolved_vault in proj_root.parents:
+        raise HerdError("Refusing to index the Obsidian Vault directory itself as a Herd project.", code=2)
+
+    proj_name = sanitize_project_name(name or proj_root.name)
+    graph_info: dict[str, Any] | None = None
+    if with_graph:
+        graph_info = run_graphify_obsidian(
+            proj_root,
+            vault_dir=resolved_vault,
+            proj_name=proj_name,
+            with_html=with_html,
+            register_global=register_global,
+        )
+
+    ctx = collect_project_context(proj_root, resolved_vault, proj_name, graph_info=graph_info)
+    hub_dir = resolved_vault / "02 - Projects" / proj_name
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    hub_path = hub_dir / f"{proj_name}.md"
+    existing = hub_path.read_text(encoding="utf-8", errors="replace") if hub_path.is_file() else None
+    hub_path.write_text(render_project_hub(ctx, existing), encoding="utf-8")
+    refresh_studio_hq(resolved_vault)
+
+    result = {
+        "project": proj_name,
+        "repo_path": str(proj_root),
+        "vault_dir": str(resolved_vault),
+        "hub_path": str(hub_path),
+        "graph_nodes": ctx["graph_nodes"],
+        "graph_edges": ctx["graph_edges"],
+        "graph_note_count": ctx["graph_note_count"],
+        "global_added": bool((graph_info or {}).get("global_added")),
+    }
+    if not quiet:
+        print(
+            f"Synced '{proj_name}' -> {hub_path} "
+            f"(branch: {ctx['branch']}, graph: {ctx['graph_nodes']} nodes / {ctx['graph_edges']} edges)"
+        )
+    return result
+
+
+def parse_graphify_global_list() -> list[str]:
+    gbin = shutil.which("graphify") or str(Path.home() / ".local" / "bin" / "graphify")
+    if not Path(gbin).exists() or not GRAPHIFY_GLOBAL_PATH.is_file():
+        return []
+    proc = run_cmd([gbin, "global", "list"], check=False, timeout=15)
+    if proc.returncode != 0:
+        return []
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    return lines
+
+
+def cmd_graph_obsidian(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).resolve()
+    vault_dir = resolve_obsidian_vault(args.vault)
+    res = memory_sync_project(
+        cwd,
+        vault_dir=vault_dir,
+        name=args.name,
+        with_graph=True,
+        with_html=args.html,
+        register_global=not getattr(args, "no_global", False),
+        quiet=True,
+    )
+    graph_dest = vault_dir / "99 - Code Graphs" / res["project"]
+    print(
+        f"Exported Obsidian knowledge graph for '{res['project']}' -> {graph_dest} "
+        f"({res['graph_note_count']} markdown notes, {res['graph_nodes']} nodes, global={res['global_added']})"
+    )
+    print(f"Updated project hub -> {res['hub_path']}")
+    return 0
+
+
+def cmd_memory_status(args: argparse.Namespace) -> int:
+    vault_dir = resolve_obsidian_vault(args.vault)
+    projects_dir = vault_dir / "02 - Projects"
+    graphs_dir = vault_dir / "99 - Code Graphs"
+    playbooks_dir = vault_dir / "03 - Playbooks & Lessons"
+
+    hubs = sorted(p for p in projects_dir.glob("*/*.md") if p.stem == p.parent.name) if projects_dir.is_dir() else []
+    graphs = sorted(d for d in graphs_dir.iterdir() if d.is_dir()) if graphs_dir.is_dir() else []
+    learned_entries = sorted((playbooks_dir / "Entries").glob("*.md")) if (playbooks_dir / "Entries").is_dir() else []
+
+    vault_git = {"initialized": (vault_dir / ".git").exists(), "branch": "-", "commits": 0, "dirty": 0}
+    if vault_git["initialized"]:
+        br = run_cmd(["git", "-C", str(vault_dir), "rev-parse", "--abbrev-ref", "HEAD"], check=False)
+        if br.returncode == 0:
+            vault_git["branch"] = br.stdout.strip() or "-"
+        cnt = run_cmd(["git", "-C", str(vault_dir), "rev-list", "--count", "HEAD"], check=False)
+        if cnt.returncode == 0 and cnt.stdout.strip().isdigit():
+            vault_git["commits"] = int(cnt.stdout.strip())
+        st = run_cmd(["git", "-C", str(vault_dir), "status", "--porcelain"], check=False)
+        if st.returncode == 0:
+            vault_git["dirty"] = len([ln for ln in st.stdout.splitlines() if ln.strip()])
+
+    global_list_lines = parse_graphify_global_list()
+    cbm_bin = shutil.which("codebase-memory-mcp") or str(Path.home() / ".local" / "bin" / "codebase-memory-mcp")
+
+    payload = {
+        "vault_dir": str(vault_dir),
+        "vault_exists": vault_dir.is_dir(),
+        "vault_git": vault_git,
+        "projects": [h.stem for h in hubs],
+        "code_graphs": [g.name for g in graphs],
+        "learned_entries": len(learned_entries),
+        "global_graph_path": str(GRAPHIFY_GLOBAL_PATH),
+        "global_graph_exists": GRAPHIFY_GLOBAL_PATH.is_file(),
+        "global_graph_list": global_list_lines,
+        "codebase_memory_mcp": str(cbm_bin) if Path(cbm_bin).exists() else None,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"Obsidian Vault:       {vault_dir} ({'exists' if payload['vault_exists'] else 'missing'})")
+    print(
+        f"Vault Git:            branch={vault_git['branch']}, commits={vault_git['commits']}, "
+        f"dirty={vault_git['dirty']}"
+    )
+    print(f"Indexed Projects ({len(hubs)}): {', '.join(payload['projects']) or '-'}")
+    print(f"Code Graphs ({len(graphs)}):      {', '.join(payload['code_graphs']) or '-'}")
+    print(f"Learned Entries:      {len(learned_entries)}")
+    print(f"Global Graphify:      {GRAPHIFY_GLOBAL_PATH} ({'ready' if GRAPHIFY_GLOBAL_PATH.is_file() else 'not initialized'})")
+    for line in global_list_lines[:15]:
+        print(f"  {line}")
+    print(f"codebase-memory-mcp:  {payload['codebase_memory_mcp'] or 'not found'}")
+    return 0
+
+
+def cmd_memory_recall(args: argparse.Namespace) -> int:
+    vault_dir = resolve_obsidian_vault(args.vault)
+    query = args.query.strip()
+    if not query:
+        raise HerdError("Query string must not be empty.", code=2)
+
+    terms = re.findall(r"[^\W_]{2,}", query.lower()) or [query.lower()]
+    proj_filter = sanitize_project_name(args.project) if args.project else None
+
+    search_roots: list[Path] = [
+        vault_dir / "00 - Studio HQ.md",
+        vault_dir / "01 - Identity & Brand",
+        vault_dir / "03 - Playbooks & Lessons",
+    ]
+    if proj_filter:
+        search_roots.append(vault_dir / "02 - Projects" / proj_filter)
+        search_roots.append(vault_dir / "99 - Code Graphs" / proj_filter / "GRAPH_REPORT.md")
+    else:
+        search_roots.append(vault_dir / "02 - Projects")
+        search_roots.extend(sorted((vault_dir / "99 - Code Graphs").glob("*/GRAPH_REPORT.md")) if (vault_dir / "99 - Code Graphs").is_dir() else [])
+
+    cwd_path = Path(args.cwd).resolve()
+    if not is_home_dir(cwd_path) and (cwd_path / ".herd").is_dir():
+        for fname in ("MEMORY.md", "INTAKE.md", "PLAN.md", "BRIEF.md"):
+            search_roots.append(cwd_path / ".herd" / fname)
+
+    candidates: list[Path] = []
+    seen_paths: set[Path] = set()
+    for root in search_roots:
+        if root.is_file():
+            if root not in seen_paths:
+                candidates.append(root)
+                seen_paths.add(root)
+        elif root.is_dir():
+            for md in sorted(root.rglob("*.md")):
+                if md not in seen_paths:
+                    candidates.append(md)
+                    seen_paths.add(md)
+
+    hits: list[dict[str, Any]] = []
+    q_lower = query.lower()
+    for path in candidates:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        low = text.lower()
+        score = 5 if q_lower in low else 0
+        matched_terms = [t for t in terms if t in low]
+        score += len(matched_terms) * 2
+        if any(t in path.name.lower() for t in terms):
+            score += 3
+        if score == 0:
+            continue
+        snippets: list[str] = []
+        for idx, line in enumerate(text.splitlines(), 1):
+            ll = line.lower()
+            if q_lower in ll or any(t in ll for t in terms):
+                snippets.append(f"L{idx}: {line.strip()[:180]}")
+                if len(snippets) >= 3:
+                    break
+        hits.append({"path": str(path), "score": score, "snippets": snippets})
+
+    hits.sort(key=lambda h: (-h["score"], h["path"]))
+    hits = hits[: args.limit]
+
+    graph_answer = ""
+    graph_status = "skipped"
+    if not args.no_graph:
+        if not GRAPHIFY_GLOBAL_PATH.is_file():
+            graph_status = "global-graph-missing"
+        else:
+            gbin = graphify_binary()
+            safe_query = query.lstrip("-").strip()
+            if not safe_query:
+                graph_status = "no-match"
+                graph_answer = ""
+            else:
+                proc = run_cmd(
+                    [gbin, "query", safe_query, "--graph", str(GRAPHIFY_GLOBAL_PATH), "--budget", str(args.budget)],
+                    check=False,
+                    timeout=60,
+                )
+                graph_answer = (proc.stdout or proc.stderr or "").strip()
+                if proc.returncode == 0:
+                    graph_status = "hit"
+                elif proc.returncode == 3:
+                    graph_status = "ambiguous"
+                elif proc.returncode == 4:
+                    graph_status = "no-match"
+                else:
+                    graph_status = f"exit-{proc.returncode}"
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "query": query,
+                    "vault_hits": hits,
+                    "global_graph": {"status": graph_status, "output": graph_answer},
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    print(f"=== Studio Memory Recall: {query!r} ===")
+    if not hits:
+        print("Vault Notes: no direct matches.")
+    else:
+        print(f"Vault Notes (top {len(hits)}):")
+        for h in hits:
+            print(f"- {h['path']} (score={h['score']})")
+            for sn in h["snippets"]:
+                print(f"    {sn}")
+    print("")
+    print(f"=== Global Graphify ({graph_status}) ===")
+    if graph_answer:
+        print(graph_answer)
+    else:
+        print("(no output)")
+    return 0
+
+
+def cmd_memory_learn(args: argparse.Namespace) -> int:
+    vault_dir = resolve_obsidian_vault(args.vault)
+    kind = args.kind.lower()
+    title = args.title.strip()
+    body = args.body.strip()
+    if not title or not body:
+        raise HerdError("Both --title and --body are required.", code=2)
+
+    proj_name = sanitize_project_name(args.project) if args.project else ""
+    tags = [t.strip().lstrip("#") for t in (args.tags or "").split(",") if t.strip()]
+    today = dt.date.today().isoformat()
+
+    if kind == "intake":
+        if proj_name:
+            target = vault_dir / "02 - Projects" / proj_name / "Intake Notes.md"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.is_file():
+                target.write_text(
+                    "\n".join(
+                        [
+                            "---",
+                            f"title: {yaml_scalar(f'{proj_name} — Intake Notes')}",
+                            'type: "intake"',
+                            f"project: {yaml_scalar(proj_name)}",
+                            f"created: {yaml_scalar(today)}",
+                            "tags:",
+                            "  - intake",
+                            "  - real-data",
+                            "---",
+                            "",
+                            f"# Intake Notes — {proj_name}",
+                            "",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+        else:
+            target = vault_dir / "01 - Identity & Brand" / "Studio Profile.md"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.is_file():
+                target.write_text("# Studio Profile\n\n", encoding="utf-8")
+
+        block = f"\n### {today} — {title}\n"
+        if tags:
+            block += f"_Tags: {', '.join(f'`{t}`' for t in tags)}_\n\n"
+        block += f"{body}\n"
+        target.write_text(target.read_text(encoding="utf-8").rstrip() + "\n" + block, encoding="utf-8")
+        print(f"Recorded intake knowledge -> {target}")
+        return 0
+
+    kind_cfg = {
+        "lesson": ("Cross-Project Lessons.md", "LESSONS", "lessons"),
+        "adr": ("Architecture Decisions.md", "ADRS", "architecture"),
+        "security": ("Security Patterns.md", "SECURITY", "security"),
+    }
+    playbook_name, marker, category = kind_cfg[kind]
+    slug = sanitize_project_name(title.lower())[:64]
+    entries_dir = vault_dir / "03 - Playbooks & Lessons" / "Entries"
+    entries_dir.mkdir(parents=True, exist_ok=True)
+    entry_path = entries_dir / f"{today}-{slug}.md"
+    suffix = 2
+    while entry_path.exists():
+        entry_path = entries_dir / f"{today}-{slug}-{suffix}.md"
+        suffix += 1
+
+    all_tags = list(dict.fromkeys([kind, category, *tags]))
+    fm_lines = [
+        "---",
+        f"title: {yaml_scalar(title)}",
+        f"type: {yaml_scalar(kind)}",
+        f"category: {yaml_scalar(category)}",
+        f"project: {yaml_scalar(proj_name)}",
+        f"created: {yaml_scalar(today)}",
+        "tags:",
+        *(f"  - {yaml_scalar(t)}" for t in all_tags),
+        "---",
+        "",
+        f"# {title}",
+        "",
+    ]
+    if proj_name:
+        fm_lines.append(f"- **Project**: [[02 - Projects/{proj_name}/{proj_name}|{proj_name}]]")
+    fm_lines.extend([f"- **Recorded**: {today}", "", body, ""])
+    entry_path.write_text("\n".join(fm_lines), encoding="utf-8")
+
+    playbook_path = vault_dir / "03 - Playbooks & Lessons" / playbook_name
+    playbook_path.parent.mkdir(parents=True, exist_ok=True)
+    if not playbook_path.is_file():
+        playbook_path.write_text(
+            f"# {playbook_path.stem}\n\n<!-- HERD:{marker}:START -->\n<!-- HERD:{marker}:END -->\n",
+            encoding="utf-8",
+        )
+    pb_text = playbook_path.read_text(encoding="utf-8")
+    start_tag = f"<!-- HERD:{marker}:START -->"
+    end_tag = f"<!-- HERD:{marker}:END -->"
+    summary_one_line = " ".join(body.splitlines()).strip()[:200]
+    proj_badge = f" (`{proj_name}`)" if proj_name else ""
+    bullet = f"- **{today}**{proj_badge} · [[Entries/{entry_path.stem}|{title}]] — {summary_one_line}"
+    pattern = re.compile(rf"{re.escape(start_tag)}(.*?){re.escape(end_tag)}", re.DOTALL)
+    m = pattern.search(pb_text)
+    if m:
+        existing_body = m.group(1).strip()
+        new_body = f"{bullet}\n{existing_body}".strip() if existing_body else bullet
+        pb_text = replace_marked_block(pb_text, marker, new_body)
+    else:
+        pb_text = replace_marked_block(pb_text, marker, bullet)
+    playbook_path.write_text(pb_text, encoding="utf-8")
+
+    print(f"Learned {kind} -> {entry_path}")
+    print(f"Linked in -> {playbook_path}")
+    return 0
+
+
+def cmd_memory(args: argparse.Namespace) -> int:
+    action = args.memory_action
+    if action == "sync":
+        memory_sync_project(
+            Path(args.cwd).resolve(),
+            vault_dir=resolve_obsidian_vault(args.vault),
+            name=args.name,
+            with_graph=args.with_graph,
+            with_html=args.html,
+            register_global=not args.no_global,
+        )
+        return 0
+    if action == "status":
+        return cmd_memory_status(args)
+    if action == "recall":
+        return cmd_memory_recall(args)
+    if action == "learn":
+        return cmd_memory_learn(args)
+    raise HerdError(f"Unknown memory action: {action}", code=2)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="herd-ctl", description="4-panel Herdr orchestration CLI")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("status", help="Show mapped Herd panels, statuses, and active locks")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--cwd", default=os.getcwd())
+    sp.add_argument("--space", help="Target Herdr space name or ID")
+    sp.set_defaults(func=cmd_status)
+
+    rp = sub.add_parser("resolve", help="Resolve a role/alias to its live hc terminal ID")
+    rp.add_argument("role", help="orchestrator|architect|executor|reviewer (or neon|carbon|argon|hydrogen|claude|sonnet|opus|codex|terra)")
+    rp.add_argument("--space", help="Target Herdr space name or ID")
+    rp.add_argument("--cwd", default=os.getcwd())
+    rp.set_defaults(func=cmd_resolve)
+
+    lp = sub.add_parser("label-current", help="Apply herd.role/panel/agent/model labels to live terminals")
+    lp.add_argument("--orchestrator")
+    lp.add_argument("--architect")
+    lp.add_argument("--executor")
+    lp.add_argument("--reviewer")
+    lp.add_argument("--auto", action="store_true", help="Auto-detect missing roles from active Herdr tab")
+    lp.set_defaults(func=cmd_label_current)
+
+    ip = sub.add_parser("init", help="Initialize Git (except $HOME) and .herd/ workspace state files")
+    ip.add_argument("dir", nargs="?", default=os.getcwd())
+    ip.add_argument("--no-git", action="store_true", help="Skip automatic git init")
+    ip.set_defaults(func=cmd_init)
+
+    lk = sub.add_parser("lock", help="Manage .herd/LOCKS.md non-overlapping file/scope locks")
+    lk_sub = lk.add_subparsers(dest="lock_action", required=True)
+
+    lk_list = lk_sub.add_parser("list", help="List active locks")
+    lk_list.add_argument("--cwd", default=os.getcwd())
+    lk_list.add_argument("--json", action="store_true")
+    lk_list.set_defaults(func=cmd_lock)
+
+    lk_check = lk_sub.add_parser("check", help="Check whether candidate paths overlap another owner's locks")
+    lk_check.add_argument("--cwd", default=os.getcwd())
+    lk_check.add_argument("--owner", required=True, choices=["neon-internal", "executor", "architect"])
+    lk_check.add_argument("--files", required=True, help="Comma-separated paths/dirs/globs")
+    lk_check.set_defaults(func=cmd_lock)
+
+    lk_acq = lk_sub.add_parser("acquire", help="Atomically acquire a non-overlapping lock")
+    lk_acq.add_argument("--cwd", default=os.getcwd())
+    lk_acq.add_argument("--owner", required=True, choices=["neon-internal", "executor", "architect"])
+    lk_acq.add_argument("--task", required=True)
+    lk_acq.add_argument("--files", required=True, help="Comma-separated paths/dirs/globs")
+    lk_acq.add_argument("--note", default="")
+    lk_acq.set_defaults(func=cmd_lock)
+
+    lk_rel = lk_sub.add_parser("release", help="Release locks by --task and/or --owner")
+    lk_rel.add_argument("--cwd", default=os.getcwd())
+    lk_rel.add_argument("--task")
+    lk_rel.add_argument("--owner", choices=["neon-internal", "executor", "architect"])
+    lk_rel.set_defaults(func=cmd_lock)
+
+    snd = sub.add_parser("send", help="Send a structured HERD HANDOFF message to a panel role")
+    snd.add_argument("role")
+    snd.add_argument("message")
+    snd.add_argument("--space", help="Target Herdr space name or ID")
+    snd.add_argument("--cwd", default=os.getcwd())
+    snd.add_argument("--wait", action="store_true")
+    snd.add_argument("--timeout", type=int)
+    snd.add_argument("--force", action="store_true")
+    snd.set_defaults(func=cmd_send)
+
+    da = sub.add_parser("dispatch-architect", help="Dispatch architecture/DB-security/hard-bug/plan-review to Panel 2 (Carbon High)")
+    da.add_argument("kind", choices=["plan-review", "arch", "db-security", "hard-bug"])
+    da.add_argument("target", help="Target file path, symbol, or problem description")
+    da.add_argument("--cwd", default=os.getcwd())
+    da.add_argument("--space")
+    da.add_argument("--wait", action="store_true")
+    da.add_argument("--timeout", type=int)
+    da.set_defaults(func=cmd_dispatch_architect)
+
+    de = sub.add_parser("dispatch-executor", help="Dispatch a standalone non-overlapping task to Panel 3 (Hydrogen)")
+    de.add_argument("task_id")
+    de.add_argument("--files", required=True, help="Comma-separated disjoint paths allowed for this task")
+    de.add_argument("--task", required=True, help="Task instructions")
+    de.add_argument("--cwd", default=os.getcwd())
+    de.add_argument("--space")
+    de.add_argument("--wait", action="store_true")
+    de.add_argument("--timeout", type=int)
+    de.set_defaults(func=cmd_dispatch_executor)
+
+    di = sub.add_parser("dispatch-intake", help="Dispatch interactive real-data user intake to Panel 3 (Hydrogen)")
+    di.add_argument("slug", help="Short identifier for this intake (e.g. portfolio-copy)")
+    di.add_argument("--cwd", default=os.getcwd())
+    di.add_argument("--schema", help="Path to mock-slot / question schema file")
+    di.add_argument("--topic", help="Short topic description")
+    di.add_argument("--space")
+    di.add_argument("--wait", action="store_true")
+    di.add_argument("--timeout", type=int)
+    di.set_defaults(func=cmd_dispatch_intake)
+
+    dr = sub.add_parser("dispatch-review", help="Dispatch an unbiased review to Panel 4 (Claude Sonnet 5.5 High / Opus 5.5 Gate)")
+    dr.add_argument("--ultra", action="store_true", help="Escalate to Claude Opus 5.5 High (or Codex Terra ULTRA if Codex backend active)")
+    dr.add_argument("--base", help="Base git ref (e.g. main or HEAD~1)")
+    dr.add_argument("--scope", help="Neutral scope & acceptance criteria")
+    dr.add_argument("--spec", help="Path to spec/brief file")
+    dr.add_argument("--backend", choices=["claude", "gemini", "codex", "colab"], help="Override reviewer backend for this dispatch (including explicit Colab Maya tunnel)")
+    dr.add_argument("--colab-session", default="herd-g4", help="Colab Maya session name when --backend colab")
+    dr.add_argument("--colab-client", choices=["claude", "codex"], default="claude", help="CLI harness when --backend colab")
+    dr.add_argument("--cwd", default=os.getcwd())
+    dr.add_argument("--space")
+    dr.add_argument("--wait", action="store_true")
+    dr.add_argument("--timeout", type=int)
+    dr.set_defaults(func=cmd_dispatch_review)
+
+    gr = sub.add_parser("git-record", help="Commit role-scoped artifacts/changes with Herd trailers")
+    gr.add_argument("--cwd", default=os.getcwd())
+    gr.add_argument("--role", required=True)
+    gr.add_argument("--agent", help="Override Herd-Agent trailer (auto-inferred from caller terminal template when omitted)")
+    gr.add_argument("--summary", required=True)
+    gr.add_argument("--task")
+    gr.add_argument("--verdict")
+    gr.add_argument("--files", help="Comma-separated paths to stage")
+    gr.add_argument("--herd-only", action="store_true")
+    gr.add_argument("--no-memory-sync", action="store_true", help="Skip non-fatal Obsidian Vault hub sync after committing")
+    gr.set_defaults(func=cmd_git_record)
+
+    gh = sub.add_parser("git-history", help="Show concise Git log with Herd-Role and Herd-Verdict trailers")
+    gh.add_argument("--cwd", default=os.getcwd())
+    gh.add_argument("-n", "--limit", type=int, default=20)
+    gh.add_argument("--herd-only", action="store_true")
+    gh.set_defaults(func=cmd_git_history)
+
+    wt = sub.add_parser("worktree", help="Manage isolated Git worktrees + 4-panel Herd Spaces")
+    wt_sub = wt.add_subparsers(dest="wt_action", required=True)
+
+    wt_new = wt_sub.add_parser("new", help="Create a Git worktree and open a 4-panel Herd Space")
+    wt_new.add_argument("branch")
+    wt_new.add_argument("--cwd", default=os.getcwd())
+    wt_new.add_argument("--base", default="HEAD")
+    wt_new.add_argument("--space")
+    wt_new.add_argument("--ultra", action="store_true", help="Start Panel 4 with Opus 5.5 High (or Codex Terra ULTRA)")
+    wt_new.add_argument("--reviewer-backend", choices=["claude", "codex", "gemini"], help="Override Panel 4 reviewer backend")
+    wt_new.add_argument("--no-space", action="store_true")
+    wt_new.set_defaults(func=cmd_worktree)
+
+    wt_ls = wt_sub.add_parser("list", help="List Git worktrees")
+    wt_ls.add_argument("--cwd", default=os.getcwd())
+    wt_ls.set_defaults(func=cmd_worktree)
+
+    wt_rm = wt_sub.add_parser("remove", help="Remove a Git worktree by branch or path")
+    wt_rm.add_argument("target")
+    wt_rm.add_argument("--cwd", default=os.getcwd())
+    wt_rm.add_argument("--force", action="store_true")
+    wt_rm.set_defaults(func=cmd_worktree)
+
+    pr = sub.add_parser("pr", help="Create or comment on GitHub PRs with Herd reports")
+    pr_sub = pr.add_subparsers(dest="pr_action", required=True)
+
+    pr_c = pr_sub.add_parser("create", help="Create a PR with auto-assembled .herd/ reports")
+    pr_c.add_argument("--cwd", default=os.getcwd())
+    pr_c.add_argument("--title")
+    pr_c.add_argument("--base")
+    pr_c.add_argument("--draft", action="store_true")
+    pr_c.add_argument("--body-file")
+    pr_c.set_defaults(func=cmd_pr)
+
+    pr_m = pr_sub.add_parser("comment", help="Post a Herd report/comment onto an open PR")
+    pr_m.add_argument("--cwd", default=os.getcwd())
+    pr_m.add_argument("--pr")
+    pr_m.add_argument("--body-file")
+    pr_m.add_argument("--body")
+    pr_m.set_defaults(func=cmd_pr)
+
+    iss = sub.add_parser("issue", help="Create or list GitHub Issues linked to .herd/STATE.md")
+    iss_sub = iss.add_subparsers(dest="issue_action", required=True)
+
+    iss_c = iss_sub.add_parser("create")
+    iss_c.add_argument("--cwd", default=os.getcwd())
+    iss_c.add_argument("--title", required=True)
+    iss_c.add_argument("--body")
+    iss_c.add_argument("--body-file")
+    iss_c.add_argument("--label")
+    iss_c.set_defaults(func=cmd_issue)
+
+    iss_l = iss_sub.add_parser("ls")
+    iss_l.add_argument("--cwd", default=os.getcwd())
+    iss_l.add_argument("--limit", type=int, default=15)
+    iss_l.set_defaults(func=cmd_issue)
+
+    us = sub.add_parser("usage", help="Check live AGY 5h/weekly & Codex quota and pacing status")
+    us.add_argument("--refresh", action="store_true")
+    us.add_argument("--json", action="store_true")
+    us.add_argument("--config", default=str(DEFAULT_SCHEDULER_CONFIG))
+    us.set_defaults(func=cmd_usage)
+
+    qp = sub.add_parser("queue", help="Manage multi-project round-robin projects and queued tasks")
+    qp.add_argument("--config", default=str(DEFAULT_SCHEDULER_CONFIG))
+    q_sub = qp.add_subparsers(dest="queue_action", required=True)
+
+    q_pa = q_sub.add_parser("project-add")
+    q_pa.add_argument("name")
+    q_pa.add_argument("path")
+    q_pa.add_argument("--slice-hours", type=float, default=2.0)
+    q_pa.add_argument("--budget-pct", type=float, default=25.0)
+    q_pa.add_argument("--space")
+    q_pa.set_defaults(func=cmd_queue)
+
+    q_pl = q_sub.add_parser("project-ls")
+    q_pl.add_argument("--json", action="store_true")
+    q_pl.set_defaults(func=cmd_queue)
+
+    q_pr = q_sub.add_parser("project-rm")
+    q_pr.add_argument("name")
+    q_pr.set_defaults(func=cmd_queue)
+
+    q_pt = q_sub.add_parser("project-toggle")
+    q_pt.add_argument("name")
+    grp = q_pt.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--enable", action="store_true")
+    grp.add_argument("--disable", action="store_true")
+    q_pt.set_defaults(func=cmd_queue)
+
+    q_add = q_sub.add_parser("add")
+    q_add.add_argument("--project", required=True)
+    q_add.add_argument("--role", required=True)
+    q_add.add_argument("--title", required=True)
+    q_add.add_argument("--prompt", required=True)
+    q_add.add_argument("--files")
+    q_add.add_argument("--priority", type=int, default=2)
+    q_add.add_argument("--ultra", action="store_true")
+    q_add.set_defaults(func=cmd_queue)
+
+    q_ls = q_sub.add_parser("ls")
+    q_ls.add_argument("--project")
+    q_ls.add_argument("--all", action="store_true")
+    q_ls.add_argument("--json", action="store_true")
+    q_ls.set_defaults(func=cmd_queue)
+
+    q_dn = q_sub.add_parser("done")
+    q_dn.add_argument("task_id")
+    q_dn.set_defaults(func=cmd_queue)
+
+    q_rm = q_sub.add_parser("rm")
+    q_rm.add_argument("task_id")
+    q_rm.set_defaults(func=cmd_queue)
+
+    sc = sub.add_parser("schedule", help="Inspect or run usage-paced round-robin scheduling ticks")
+    sc.add_argument("--config", default=str(DEFAULT_SCHEDULER_CONFIG))
+    sc_sub = sc.add_subparsers(dest="sched_action", required=True)
+
+    sc_st = sc_sub.add_parser("status")
+    sc_st.add_argument("--refresh", action="store_true")
+    sc_st.add_argument("--json", action="store_true")
+    sc_st.set_defaults(func=cmd_schedule)
+
+    sc_tk = sc_sub.add_parser("tick")
+    sc_tk.add_argument("--dry-run", action="store_true")
+    sc_tk.add_argument("--refresh", action="store_true")
+    sc_tk.set_defaults(func=cmd_schedule)
+
+    sc_di = sc_sub.add_parser("daemon-install")
+    sc_di.add_argument("--interval-min", type=int, default=15)
+    sc_di.add_argument("--start", action="store_true")
+    sc_di.set_defaults(func=cmd_schedule)
+
+    sc_dr = sc_sub.add_parser("daemon-remove")
+    sc_dr.set_defaults(func=cmd_schedule)
+
+    bs = sub.add_parser("bootstrap", help="Spawn a fresh 2x2 4-panel Herd layout in a new Herdr space")
+    bs.add_argument("--space", help="Space name")
+    bs.add_argument("--folder", default=os.getcwd())
+    bs.add_argument("--tab", default="Agents")
+    bs.add_argument("--worktree", help="Create a Git worktree for <branch> and open its Space")
+    bs.add_argument("--no-init", action="store_true", help="Skip automatic Git/.herd init")
+    bs.add_argument("--ultra", action="store_true", help="Start Panel 4 with Claude Opus 5.5 High (or Codex Terra ULTRA)")
+    bs.add_argument("--reviewer-backend", choices=["claude", "codex", "gemini"], help="Override Panel 4 reviewer backend (default: scheduler policy)")
+    bs.add_argument("--show-changes", action="store_true", help="Open Herdr right-hand Git Changes panel")
+    bs.set_defaults(func=cmd_bootstrap)
+
+    go = sub.add_parser("graph-obsidian", help="Build a 0-LLM Tree-sitter graph, register in Global Graphify, and sync Obsidian Vault")
+    go.add_argument("--cwd", default=os.getcwd())
+    go.add_argument("--vault", help="Target Obsidian Vault directory (auto-detected if omitted)")
+    go.add_argument("--name", help="Project name under <vault>/99 - Code Graphs/ and 02 - Projects/")
+    go.add_argument("--html", action="store_true", help="Also copy interactive graph.html alongside Obsidian notes")
+    go.add_argument("--no-global", action="store_true", help="Skip adding this graph to ~/.graphify/global-graph.json")
+    go.set_defaults(func=cmd_graph_obsidian)
+
+    mem = sub.add_parser("memory", help="Unified Obsidian Vault + Graphify Global + .herd/ Studio Second-Brain")
+    mem_sub = mem.add_subparsers(dest="memory_action", required=True)
+
+    mem_sync = mem_sub.add_parser("sync", help="Synchronize a project's Git/.herd state (and optional code graph) to Obsidian Vault")
+    mem_sync.add_argument("--cwd", default=os.getcwd())
+    mem_sync.add_argument("--vault", help="Target Obsidian Vault directory")
+    mem_sync.add_argument("--name", help="Override project name in Vault")
+    mem_sync.add_argument("--with-graph", action="store_true", help="Also run 0-LLM Graphify AST export + Global Graphify registration")
+    mem_sync.add_argument("--html", action="store_true", help="Include interactive graph.html when --with-graph is set")
+    mem_sync.add_argument("--no-global", action="store_true", help="Skip registering graph in ~/.graphify/global-graph.json")
+    mem_sync.set_defaults(func=cmd_memory)
+
+    mem_st = mem_sub.add_parser("status", help="Inspect Studio Vault, indexed project hubs, and Global Graphify")
+    mem_st.add_argument("--vault", help="Target Obsidian Vault directory")
+    mem_st.add_argument("--json", action="store_true")
+    mem_st.set_defaults(func=cmd_memory)
+
+    mem_rec = mem_sub.add_parser("recall", help="Query Studio Vault notes, active .herd/ memory, and Global Graphify")
+    mem_rec.add_argument("query", help="Topic, symbol, or question to recall")
+    mem_rec.add_argument("--cwd", default=os.getcwd())
+    mem_rec.add_argument("--vault", help="Target Obsidian Vault directory")
+    mem_rec.add_argument("--project", help="Filter Vault search to a specific project")
+    mem_rec.add_argument("--limit", type=int, default=8)
+    mem_rec.add_argument("--budget", type=int, default=1200)
+    mem_rec.add_argument("--no-graph", action="store_true", help="Skip querying ~/.graphify/global-graph.json")
+    mem_rec.add_argument("--json", action="store_true")
+    mem_rec.set_defaults(func=cmd_memory)
+
+    mem_lrn = mem_sub.add_parser("learn", help="Record a durable cross-project lesson, ADR, security rule, or intake fact")
+    mem_lrn.add_argument("--kind", required=True, choices=["lesson", "adr", "security", "intake"])
+    mem_lrn.add_argument("--title", required=True)
+    mem_lrn.add_argument("--body", required=True)
+    mem_lrn.add_argument("--project", help="Associate entry with a project hub name")
+    mem_lrn.add_argument("--tags", help="Comma-separated Obsidian tags")
+    mem_lrn.add_argument("--vault", help="Target Obsidian Vault directory")
+    mem_lrn.set_defaults(func=cmd_memory)
+
+    cb = sub.add_parser("colab", help="Manage Colab G4 multi-model Project Maya GPU overflow adapter")
+    cb_sub = cb.add_subparsers(dest="colab_action", required=True)
+
+    cb_pre = cb_sub.add_parser("presets", help="List available G4 Maya model presets and memory footprints")
+    cb_pre.add_argument("--json", action="store_true")
+    cb_pre.set_defaults(func=cmd_colab)
+
+    cb_st = cb_sub.add_parser("status", help="Inspect active Colab Maya session, tunnel, and Bearer auth")
+    cb_st.add_argument("--session", default="herd-g4")
+    cb_st.add_argument("--json", action="store_true")
+    cb_st.set_defaults(func=cmd_colab)
+
+    cb_env = cb_sub.add_parser("env", help="Print client shell exports for Colab Maya tunnel")
+    cb_env.add_argument("--session", default="herd-g4")
+    cb_env.add_argument("--client", choices=["claude", "codex", "openai"], default="claude")
+    cb_env.add_argument("--reveal", action="store_true")
+    cb_env.set_defaults(func=cmd_colab)
+
+    cb_go = cb_sub.add_parser("start", help="Explicitly launch Colab G4 VM, pinned Maya v1.1.87 server, SSH tunnel, and watchdog")
+    cb_go.add_argument("--preset", default="glm53-flash-l")
+    cb_go.add_argument("--uncensored", action="store_true", help="Use refusal-reduced glm53-flash-m-derisked when no preset specified")
+    cb_go.add_argument("--session", default="herd-g4")
+    cb_go.add_argument("--port", type=int)
+    cb_go.add_argument("--remote-port", type=int)
+    cb_go.add_argument("--parallel", type=int)
+    cb_go.add_argument("--context", type=int)
+    cb_go.add_argument("--idle-mins", type=int)
+    cb_go.add_argument("--dflash2", action="store_true")
+    cb_go.add_argument("--wait", action="store_true")
+    cb_go.add_argument("--yes", action="store_true")
+    cb_go.add_argument("--json", action="store_true")
+    cb_go.set_defaults(func=cmd_colab)
+
+    cb_sp = cb_sub.add_parser("stop", help="Stop local tunnel/watchdog and optionally terminate billable Colab VM")
+    cb_sp.add_argument("--session", default="herd-g4")
+    cb_sp.add_argument("--stop-vm", action="store_true")
+    cb_sp.add_argument("--json", action="store_true")
+    cb_sp.set_defaults(func=cmd_colab)
+
+    cb_tn = cb_sub.add_parser("tunnel", help="Open or restore loopback SSH tunnel to existing Colab session")
+    cb_tn.add_argument("--session", default="herd-g4")
+    cb_tn.add_argument("--port", type=int)
+    cb_tn.add_argument("--remote-port", type=int)
+    cb_tn.set_defaults(func=cmd_colab)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except HerdError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return exc.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,16 @@
+{
+  "round": "r07",
+  "metrics1440": {
+    "bodyFont": "Inter, sans-serif",
+    "h1": "4-panel AI orchestration for local repos",
+    "h1Font": "\"Space Grotesk\", sans-serif",
+    "h1Size": "61.92px",
+    "overflowX": 0
+  },
+  "overflow1024": 0,
+  "overflow390": 0,
+  "afterClickText": "Panel 2 Architect (Carbon)p2 · Gemini 4 Carbon (High) · No overlapping locks activeidle",
+  "copyLintOut": "== /tmp/herd-rendered-435659.html  (550 words)  0 FAIL, 1 WARN\n  WARN copy-stat-strip      stat strip x1\n       - 13 / 12 / 10 / 144 / 240 / 90 / 144 / 72 / 96 / 72 / 96 / 54 / 72\n       fix: a strip only of figures the brief gives (a price, hours, a count); otherwise put each number in the sentence it proves, or leave it out\n  INFO copy-triads          2 lists of three (about one in 275 words)\n       - Obsidian bases, lock invariants, and multi-agent\n       - Carbon High, Hydrogen, and Claude",
+  "impeccableFindings": "0 findings",
+  "errorsOut": "{\"success\":true,\"data\":{\"errors\":[],\"lifecycle\":{\"effectiveLaunch\":{\"browserLaunched\":true,\"engine\":\"chrome\",\"launchHash\":17461799183016884555},\"launched\":false,\"relaunchedBrowser\":false,\"restartedBackground\":false,\"restoreStatus\":\"not_configured\",\"reused\":true,\"saveStatus\":\"not_attempted\"}},\"error\":null}"
+}
