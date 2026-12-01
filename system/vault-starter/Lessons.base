@@ -1,0 +1,29 @@
+filters:
+  or:
+    - type == "playbook"
+    - type == "lesson"
+    - type == "adr"
+    - type == "security"
+properties:
+  file.name:
+    displayName: Title
+  note.type:
+    displayName: Type
+  note.category:
+    displayName: Category
+  note.project:
+    displayName: Project
+  note.created:
+    displayName: Created
+views:
+  - type: table
+    name: Playbooks & Lessons
+    order:
+      - file.name
+      - type
+      - category
+      - project
+      - created
+    sort:
+      - property: file.name
+        direction: ASC

@@ -1,0 +1,12 @@
+# Obsidian local UI/cache state
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/plugins/**/data.json
+.trash/
+.DS_Store
+
+# Graphify AST outputs are regenerable per project; keep only GRAPH_REPORT.md in Git
+99 - Code Graphs/**
+!99 - Code Graphs/
+!99 - Code Graphs/*/
+!99 - Code Graphs/*/GRAPH_REPORT.md

@@ -1,0 +1,36 @@
+filters: type == "project"
+properties:
+  file.name:
+    displayName: Project
+  note.status:
+    displayName: Status
+  note.git_branch:
+    displayName: Branch
+  note.last_role:
+    displayName: Last Role
+  note.last_verdict:
+    displayName: Verdict
+  note.graph_nodes:
+    displayName: Nodes
+  note.graph_edges:
+    displayName: Edges
+  note.updated:
+    displayName: Updated
+  note.repo_path:
+    displayName: Repo Path
+views:
+  - type: table
+    name: Active Projects
+    order:
+      - file.name
+      - status
+      - git_branch
+      - last_role
+      - last_verdict
+      - graph_nodes
+      - graph_edges
+      - updated
+      - repo_path
+    sort:
+      - property: updated
+        direction: DESC

@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "Figma": {
+      "disabled": false,
+      "serverUrl": "https://mcp.figma.com/mcp"
+    },
+    "Higgsfield": {
+      "disabled": false,
+      "serverUrl": "https://mcp.higgsfield.ai/mcp"
+    },
+    "inspo": {
+      "disabled": false,
+      "serverUrl": "https://inspomcp.dev/api/mcp"
+    },
+    "codebase-memory-mcp": {
+      "command": "{{HOME}}/.local/bin/codebase-memory-mcp",
+      "args": []
+    }
+  }
+}
