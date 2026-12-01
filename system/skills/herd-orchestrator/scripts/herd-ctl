@@ -170,6 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     gh.add_argument("--cwd", default=os.getcwd())
     gh.add_argument("-n", "--limit", type=int, default=20)
     gh.add_argument("--herd-only", action="store_true")
+    gh.add_argument("--github", action="store_true", help="Also list open GitHub Issues and Pull Requests via gh")
     gh.set_defaults(func=cmd_git_history)
 
     wt = sub.add_parser("worktree", help="Manage isolated Git worktrees + 4-panel Herd Spaces")
@@ -195,14 +196,17 @@ def build_parser() -> argparse.ArgumentParser:
     wt_rm.add_argument("--force", action="store_true")
     wt_rm.set_defaults(func=cmd_worktree)
 
-    pr = sub.add_parser("pr", help="Create or comment on GitHub PRs with Herd reports")
+    pr = sub.add_parser("pr", help="Create, list, comment on, or merge GitHub PRs with Herd reports")
     pr_sub = pr.add_subparsers(dest="pr_action", required=True)
 
     pr_c = pr_sub.add_parser("create", help="Create a PR with auto-assembled .herd/ reports")
     pr_c.add_argument("--cwd", default=os.getcwd())
     pr_c.add_argument("--title")
     pr_c.add_argument("--base")
+    pr_c.add_argument("--issue", help="Link GitHub issue number (adds Closes #<N>; auto-inferred from feat/<N>-* or fix/<N>-* branch)")
+    pr_c.add_argument("--no-auto-issue", action="store_true", help="Disable automatic issue inference from branch name")
     pr_c.add_argument("--draft", action="store_true")
+    pr_c.add_argument("--body", help="Optional high-level PR summary prepended to .herd/ reports")
     pr_c.add_argument("--body-file")
     pr_c.set_defaults(func=cmd_pr)
 
@@ -213,7 +217,22 @@ def build_parser() -> argparse.ArgumentParser:
     pr_m.add_argument("--body")
     pr_m.set_defaults(func=cmd_pr)
 
-    iss = sub.add_parser("issue", help="Create or list GitHub Issues linked to .herd/STATE.md")
+    pr_l = pr_sub.add_parser("ls", help="List GitHub Pull Requests")
+    pr_l.add_argument("--cwd", default=os.getcwd())
+    pr_l.add_argument("--limit", type=int, default=15)
+    pr_l.add_argument("--state", choices=["open", "closed", "merged", "all"], default="open")
+    pr_l.set_defaults(func=cmd_pr)
+
+    pr_mg = pr_sub.add_parser("merge", help="Merge a GitHub PR cleanly after Panel 4 verification")
+    pr_mg.add_argument("--cwd", default=os.getcwd())
+    pr_mg.add_argument("--pr", help="Optional PR number/URL/branch (defaults to current branch PR)")
+    pr_mg.add_argument("--strategy", choices=["merge", "squash", "rebase"], default="merge")
+    pr_mg.add_argument("--delete-branch", action="store_true")
+    pr_mg.add_argument("--require-review", action="store_true", help="Fail unless .herd/reviews/REV-*.md exists and is APPROVE")
+    pr_mg.add_argument("--force", action="store_true", help="Bypass .herd/reviews/ verdict guard")
+    pr_mg.set_defaults(func=cmd_pr)
+
+    iss = sub.add_parser("issue", help="Manage GitHub Issues linked to .herd/STATE.md")
     iss_sub = iss.add_subparsers(dest="issue_action", required=True)
 
     iss_c = iss_sub.add_parser("create")
@@ -227,7 +246,21 @@ def build_parser() -> argparse.ArgumentParser:
     iss_l = iss_sub.add_parser("ls")
     iss_l.add_argument("--cwd", default=os.getcwd())
     iss_l.add_argument("--limit", type=int, default=15)
+    iss_l.add_argument("--state", choices=["open", "closed", "all"], default="open")
     iss_l.set_defaults(func=cmd_issue)
+
+    iss_cm = iss_sub.add_parser("comment")
+    iss_cm.add_argument("--cwd", default=os.getcwd())
+    iss_cm.add_argument("--issue", required=True)
+    iss_cm.add_argument("--body")
+    iss_cm.add_argument("--body-file")
+    iss_cm.set_defaults(func=cmd_issue)
+
+    iss_cl = iss_sub.add_parser("close")
+    iss_cl.add_argument("--cwd", default=os.getcwd())
+    iss_cl.add_argument("--issue", required=True)
+    iss_cl.add_argument("--comment")
+    iss_cl.set_defaults(func=cmd_issue)
 
     us = sub.add_parser("usage", help="Check live AGY 5h/weekly & Codex quota and pacing status")
     us.add_argument("--refresh", action="store_true")

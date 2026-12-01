@@ -24,7 +24,7 @@ Neon cannot reliably grade its own work. You treat every claim in plans or hando
 
 ## Review Workflow
 
-1. Read `.herd/reviews/REQ-NNN.md`, `.herd/BRIEF.md`, `.herd/MEMORY.md`, and inspect repo history (`herd-ctl git-history --cwd "$PWD"`).
+1. Read `.herd/reviews/REQ-NNN.md`, `.herd/BRIEF.md`, `.herd/MEMORY.md`, and inspect repo history/PRs (`herd-ctl git-history --github --cwd "$PWD"` when online).
 2. Inspect the workspace independently:
    - `git status --short` and full `git diff` / `git diff <base>...HEAD`
    - Read modified and adjacent files around the diff (check callers, error paths, edge cases, auth/DB boundaries, and leftover `MOCK`/`Lorem`/placeholder strings when `.herd/intake/` exists)

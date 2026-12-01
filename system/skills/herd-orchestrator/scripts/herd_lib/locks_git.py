@@ -474,6 +474,18 @@ def cmd_git_history(args: argparse.Namespace) -> int:
         role = (parts[3] if len(parts) > 3 else "").strip() or "-"
         verdict = (parts[4] if len(parts) > 4 else "").strip() or "-"
         print(f"{sha:<9} {date:<11} {role:<13} {verdict:<20} {subj}")
+
+    if getattr(args, "github", False) and shutil.which("gh"):
+        rem = run_cmd(["git", "-C", str(repo_top), "remote", "get-url", "origin"], check=False)
+        if rem.returncode == 0 and rem.stdout.strip():
+            iss = run_cmd(["gh", "issue", "list", "--limit", "10"], cwd=repo_top, check=False, timeout=20)
+            prs = run_cmd(["gh", "pr", "list", "--limit", "10"], cwd=repo_top, check=False, timeout=20)
+            if iss.returncode == 0:
+                print("\nOpen GitHub Issues:")
+                print(iss.stdout.strip() or "  (none)")
+            if prs.returncode == 0:
+                print("\nOpen GitHub Pull Requests:")
+                print(prs.stdout.strip() or "  (none)")
     return 0
 
 
@@ -531,20 +543,64 @@ def append_state_link(cwd: Path, heading: str, line: str) -> None:
     state_file.write_text(text, encoding="utf-8")
 
 
-def compose_pr_body(cwd: Path, base: str | None) -> str:
+def _infer_issue_from_branch(repo_top: Path) -> str | None:
+    proc = run_cmd(["git", "-C", str(repo_top), "rev-parse", "--abbrev-ref", "HEAD"], check=False)
+    if proc.returncode != 0:
+        return None
+    branch = proc.stdout.strip()
+    m = re.match(r"^(?:feat|fix|refactor|docs|chore)/(\d+)-", branch)
+    return m.group(1) if m else None
+
+
+def _normalize_issue_num(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lstrip("#")
+    if not cleaned:
+        return None
+    if not re.fullmatch(r"\d+", cleaned):
+        raise HerdError(f"Invalid GitHub issue number '{raw}'. Expected digits (e.g. 12).", code=2)
+    return cleaned
+
+
+def _latest_review_verdict(herd_dir: Path) -> tuple[str, str] | None:
+    rev_rep = latest_md_file(herd_dir / "reviews", "REV-*.md")
+    if not rev_rep:
+        return None
+    text = rev_rep.read_text(encoding="utf-8")
+    m = re.search(
+        r"(?:##\s*Verdict\s*\n+\s*|\*\*Verdict\*\*:\s*|Verdict:\s*)\*{0,2}(APPROVE|CHANGES_REQUESTED|BLOCKED)\*{0,2}",
+        text,
+        re.I,
+    )
+    if m:
+        return rev_rep.name, m.group(1).upper()
+    return rev_rep.name, "UNKNOWN"
+
+
+def compose_pr_body(cwd: Path, base: str | None, *, issue: str | None = None, summary: str | None = None) -> str:
     herd_dir = find_herd_root(cwd)
     parts: list[str] = []
+    norm_issue = _normalize_issue_num(issue)
+    if norm_issue:
+        parts.append(f"Closes #{norm_issue}")
+    if summary:
+        parts.append("## Summary\n" + sanitize_herd_doc_text(summary.strip(), cwd))
+
     brief = herd_dir / "BRIEF.md"
     if brief.exists():
-        parts.append("## Brief Summary\n" + "\n".join(brief.read_text(encoding="utf-8").splitlines()[:25]))
+        raw_brief = "\n".join(brief.read_text(encoding="utf-8").splitlines()[:25])
+        parts.append("## Brief Summary\n" + sanitize_herd_doc_text(raw_brief, cwd))
 
     arch_rep = latest_md_file(herd_dir / "arch", "PLAN-REVIEW-*.md") or latest_md_file(herd_dir / "arch", "ADR-*.md")
     if arch_rep:
-        parts.append(f"## Panel 2 Architect Report (`{arch_rep.name}`)\n" + "\n".join(arch_rep.read_text(encoding="utf-8").splitlines()[:40]))
+        raw_arch = "\n".join(arch_rep.read_text(encoding="utf-8").splitlines()[:40])
+        parts.append(f"## Panel 2 Architect Report (`{arch_rep.name}`)\n" + sanitize_herd_doc_text(raw_arch, cwd))
 
     rev_rep = latest_md_file(herd_dir / "reviews", "REV-*.md")
     if rev_rep:
-        parts.append(f"## Panel 4 Independent Review (`{rev_rep.name}`)\n" + "\n".join(rev_rep.read_text(encoding="utf-8").splitlines()[:60]))
+        raw_rev = "\n".join(rev_rep.read_text(encoding="utf-8").splitlines()[:60])
+        parts.append(f"## Panel 4 Independent Review (`{rev_rep.name}`)\n" + sanitize_herd_doc_text(raw_rev, cwd))
 
     ref_range = f"{base}..HEAD" if base else "HEAD"
     log_p = run_cmd(["git", "-C", str(cwd), "log", ref_range, "-n15", "--oneline"], check=False)
@@ -554,16 +610,26 @@ def compose_pr_body(cwd: Path, base: str | None) -> str:
     return "\n\n".join(parts) or "Automated Herd PR."
 
 
-def cmd_pr(args: argparse.Namespace) -> int:
-    cwd = Path(args.cwd).resolve()
+def _require_github_origin(repo_top: Path) -> None:
     if not shutil.which("gh"):
         raise HerdError("'gh' CLI not found in PATH.", code=1)
+    remote = run_cmd(["git", "-C", str(repo_top), "remote", "get-url", "origin"], check=False)
+    if remote.returncode != 0 or not remote.stdout.strip():
+        raise HerdError(f"Repository {repo_top} has no 'origin' remote configured.", code=2)
+
+
+def cmd_pr(args: argparse.Namespace) -> int:
+    cwd = Path(args.cwd).resolve()
     repo_top = git_repo_top(cwd)
 
+    if args.pr_action == "ls":
+        _require_github_origin(repo_top)
+        proc = run_cmd(["gh", "pr", "list", "--limit", str(args.limit), "--state", args.state], cwd=repo_top, timeout=30)
+        print(proc.stdout.strip() or "No pull requests.")
+        return 0
+
     if args.pr_action == "create":
-        remote = run_cmd(["git", "-C", str(repo_top), "remote", "get-url", "origin"], check=False)
-        if remote.returncode != 0:
-            raise HerdError(f"Repository {repo_top} has no 'origin' remote configured.", code=2)
+        _require_github_origin(repo_top)
         cmd = ["gh", "pr", "create"]
         if args.title:
             cmd.extend(["--title", args.title])
@@ -571,10 +637,23 @@ def cmd_pr(args: argparse.Namespace) -> int:
             cmd.extend(["--base", args.base])
         if args.draft:
             cmd.append("--draft")
+        issue_ref = getattr(args, "issue", None)
+        if not issue_ref and not getattr(args, "no_auto_issue", False):
+            issue_ref = _infer_issue_from_branch(repo_top)
         if args.body_file:
             cmd.extend(["--body-file", str(Path(args.body_file).resolve())])
         else:
-            cmd.extend(["--body", compose_pr_body(repo_top, args.base)])
+            cmd.extend(
+                [
+                    "--body",
+                    compose_pr_body(
+                        repo_top,
+                        args.base,
+                        issue=issue_ref,
+                        summary=getattr(args, "body", None),
+                    ),
+                ]
+            )
         proc = run_cmd(cmd, cwd=repo_top, timeout=60)
         url = proc.stdout.strip()
         print(url)
@@ -583,6 +662,7 @@ def cmd_pr(args: argparse.Namespace) -> int:
         return 0
 
     if args.pr_action == "comment":
+        _require_github_origin(repo_top)
         cmd = ["gh", "pr", "comment"]
         if args.pr:
             cmd.append(args.pr)
@@ -597,21 +677,47 @@ def cmd_pr(args: argparse.Namespace) -> int:
             print(proc.stdout.strip())
         return 0
 
+    if args.pr_action == "merge":
+        _require_github_origin(repo_top)
+        latest_rev = _latest_review_verdict(find_herd_root(repo_top))
+        if not getattr(args, "force", False):
+            if getattr(args, "require_review", False) and latest_rev is None:
+                raise HerdError("Cannot merge PR: no independent REV-*.md verdict found in .herd/reviews/.", code=2)
+            if latest_rev and latest_rev[1] in ("CHANGES_REQUESTED", "BLOCKED"):
+                raise HerdError(
+                    f"Cannot merge PR: latest independent review {latest_rev[0]} is {latest_rev[1]} (fix issues and re-review, or pass --force).",
+                    code=2,
+                )
+        cmd = ["gh", "pr", "merge"]
+        if args.pr:
+            cmd.append(args.pr)
+        cmd.append(f"--{args.strategy}")
+        if args.delete_branch:
+            cmd.append("--delete-branch")
+        proc = run_cmd(cmd, cwd=repo_top, timeout=60)
+        if proc.stdout.strip():
+            print(proc.stdout.strip())
+        append_state_link(repo_top, "GitHub Links", f"Merged PR ({args.pr or 'current-branch'}, strategy={args.strategy}) at {now_iso()}")
+        return 0
+
     raise HerdError(f"Unknown pr action: {args.pr_action}", code=2)
 
 
 def cmd_issue(args: argparse.Namespace) -> int:
     cwd = Path(args.cwd).resolve()
-    if not shutil.which("gh"):
-        raise HerdError("'gh' CLI not found in PATH.", code=1)
     repo_top = git_repo_top(cwd)
+    _require_github_origin(repo_top)
 
     if args.issue_action == "create":
         cmd = ["gh", "issue", "create", "--title", args.title]
         if args.body_file:
             cmd.extend(["--body-file", str(Path(args.body_file).resolve())])
         else:
-            cmd.extend(["--body", args.body or f"Created via `herd-ctl issue create` at {now_iso()}."])
+            body_text = sanitize_herd_doc_text(
+                args.body or f"Created via `herd-ctl issue create` at {now_iso()}.",
+                repo_top,
+            )
+            cmd.extend(["--body", body_text])
         if args.label:
             for lbl in args.label.split(","):
                 if lbl.strip():
@@ -624,8 +730,40 @@ def cmd_issue(args: argparse.Namespace) -> int:
         return 0
 
     if args.issue_action == "ls":
-        proc = run_cmd(["gh", "issue", "list", "--limit", str(args.limit)], cwd=repo_top, timeout=30)
+        proc = run_cmd(
+            ["gh", "issue", "list", "--limit", str(args.limit), "--state", getattr(args, "state", "open")],
+            cwd=repo_top,
+            timeout=30,
+        )
         print(proc.stdout.strip() or "No issues.")
+        return 0
+
+    if args.issue_action == "comment":
+        issue_num = _normalize_issue_num(args.issue)
+        if not issue_num:
+            raise HerdError("--issue is required.", code=2)
+        cmd = ["gh", "issue", "comment", issue_num]
+        if args.body_file:
+            cmd.extend(["--body-file", str(Path(args.body_file).resolve())])
+        elif args.body:
+            cmd.extend(["--body", sanitize_herd_doc_text(args.body, repo_top)])
+        else:
+            raise HerdError("Provide --body or --body-file.", code=2)
+        proc = run_cmd(cmd, cwd=repo_top, timeout=60)
+        if proc.stdout.strip():
+            print(proc.stdout.strip())
+        return 0
+
+    if args.issue_action == "close":
+        issue_num = _normalize_issue_num(args.issue)
+        if not issue_num:
+            raise HerdError("--issue is required.", code=2)
+        cmd = ["gh", "issue", "close", issue_num]
+        if getattr(args, "comment", None):
+            cmd.extend(["--comment", sanitize_herd_doc_text(args.comment, repo_top)])
+        proc = run_cmd(cmd, cwd=repo_top, timeout=60)
+        if proc.stdout.strip():
+            print(proc.stdout.strip())
         return 0
 
     raise HerdError(f"Unknown issue action: {args.issue_action}", code=2)

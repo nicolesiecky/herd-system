@@ -329,6 +329,8 @@ async function main() {
         ['git-record', '--help'],
         ['git-history', '--help'],
         ['worktree', '--help'],
+        ['pr', '--help'],
+        ['issue', '--help'],
         ['usage', '--help'],
         ['queue', '--help'],
         ['schedule', '--help'],
@@ -1140,6 +1142,94 @@ process.exit(1);
       assert.match(herdOnlyRes.stdout, /REV-001/);
       assert.doesNotMatch(herdOnlyRes.stdout, /initial app module/);
       return 'all 4 role commits and trailers verified via git log & herd-ctl git-history';
+    });
+
+    await runCheck('git.github_issue_pr_workflow_and_delete_record', 'git', 'GitHub issue/PR lifecycle, path sanitization, review merge gate, and git-record deletion', () => {
+      const ghRoot = path.join(tmpRoot, 'gh-workflow');
+      const ghBin = path.join(ghRoot, 'bin');
+      const ghLog = path.join(ghRoot, 'gh-calls.log');
+      fs.mkdirSync(ghBin, { recursive: true });
+      const ghMock = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(ghLog)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'issue' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/issues/42');
+  process.exit(0);
+}
+if (args[0] === 'issue' && args[1] === 'list') {
+  console.log('#42\\tDemo issue\\topen');
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/pull/7');
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'list') {
+  console.log('#7\\tfeat/42-demo\\tDemo PR');
+  process.exit(0);
+}
+if (args[0] === 'issue' || args[0] === 'pr') {
+  console.log('ok');
+  process.exit(0);
+}
+process.exit(1);
+`;
+      fs.writeFileSync(path.join(ghBin, 'gh'), ghMock, { mode: 0o755 });
+      const ghRepo = setupTempGitRepo(ghRoot, 'gh-flow-repo', { HERD_OBSIDIAN_VAULT: tmpVault });
+      const env = { ...BASE_ENV, PATH: `${ghBin}${path.delimiter}${process.env.PATH || ''}`, HERD_OBSIDIAN_VAULT: tmpVault };
+
+      assertExit(runSync('git', ['-C', ghRepo, 'remote', 'add', 'origin', 'https://github.com/example/repo.git']), 0, 'add origin');
+      assertExit(runSync('git', ['-C', ghRepo, 'checkout', '-b', 'feat/42-demo']), 0, 'checkout feat/42-demo');
+
+      // Verify git-record handles both staged deletions (git rm) and unstaged deletions (rm) cleanly
+      fs.writeFileSync(path.join(ghRepo, 'obsolete.txt'), 'remove me\n', 'utf8');
+      fs.writeFileSync(path.join(ghRepo, 'obsolete2.txt'), 'remove me too\n', 'utf8');
+      assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--files', 'obsolete.txt,obsolete2.txt', '--summary', 'add temp files', '--no-memory-sync'], { env }), 0, 'add temp files');
+      assertExit(runSync('git', ['-C', ghRepo, 'rm', '-q', 'obsolete.txt']), 0, 'git rm obsolete.txt');
+      assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--files', 'obsolete.txt', '--summary', 'remove obsolete.txt cleanly', '--no-memory-sync'], { env }), 0, 'git-record staged deletion');
+      fs.unlinkSync(path.join(ghRepo, 'obsolete2.txt'));
+      assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--files', 'obsolete2.txt', '--summary', 'remove obsolete2.txt cleanly', '--no-memory-sync'], { env }), 0, 'git-record unstaged deletion');
+
+      // Embed an explicit host path in BRIEF.md to confirm compose_pr_body sanitizes it
+      fs.writeFileSync(path.join(ghRepo, '.herd', 'BRIEF.md'), `# Brief\nWorkspace path: ${ghRepo}/src/app.ts\n`, 'utf8');
+
+      assertExit(runSync('herd-ctl', ['issue', 'create', '--cwd', ghRepo, '--title', 'Add demo flow', '--label', 'enhancement'], { env }), 0, 'issue create');
+      const issLs = runSync('herd-ctl', ['issue', 'ls', '--cwd', ghRepo, '--state', 'open'], { env });
+      assertExit(issLs, 0, 'issue ls');
+      assert.match(issLs.stdout, /#42/);
+      assertExit(runSync('herd-ctl', ['issue', 'comment', '--cwd', ghRepo, '--issue', '#42', '--body', `Note from ${ghRepo}/docs.md`], { env }), 0, 'issue comment');
+
+      const prCreate = runSync('herd-ctl', ['pr', 'create', '--cwd', ghRepo, '--title', 'Demo PR'], { env });
+      assertExit(prCreate, 0, 'pr create');
+      assert.match(prCreate.stdout, /pull\/7/);
+
+      const histGh = runSync('herd-ctl', ['git-history', '--cwd', ghRepo, '--github'], { env });
+      assertExit(histGh, 0, 'git-history --github');
+      assert.match(histGh.stdout, /Open GitHub Issues:/);
+      assert.match(histGh.stdout, /Open GitHub Pull Requests:/);
+
+      // Review merge gate: block CHANGES_REQUESTED unless --force, allow APPROVE
+      fs.writeFileSync(path.join(ghRepo, '.herd', 'reviews', 'REV-001.md'), '# REV-001\n\n## Verdict\n\n**CHANGES_REQUESTED**\n', 'utf8');
+      const blockedMerge = runSync('herd-ctl', ['pr', 'merge', '--cwd', ghRepo, '--delete-branch'], { env });
+      assertExit(blockedMerge, 2, 'pr merge blocked by CHANGES_REQUESTED');
+
+      fs.writeFileSync(path.join(ghRepo, '.herd', 'reviews', 'REV-002.md'), '# REV-002\n\n## Verdict\n\n**APPROVE**\n', 'utf8');
+      assertExit(runSync('herd-ctl', ['pr', 'merge', '--cwd', ghRepo, '--delete-branch'], { env }), 0, 'pr merge after APPROVE');
+      assertExit(runSync('herd-ctl', ['issue', 'close', '--cwd', ghRepo, '--issue', '42', '--comment', 'Closed via PR #7'], { env }), 0, 'issue close');
+
+      const ghCalls = fs.readFileSync(ghLog, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+      const prCall = ghCalls.find((c) => c[0] === 'pr' && c[1] === 'create');
+      assert.ok(prCall, 'missing gh pr create invocation');
+      const bodyArg = prCall[prCall.indexOf('--body') + 1];
+      assert.ok(bodyArg.startsWith('Closes #42'), `PR body must auto-prepend Closes #42 from branch: ${bodyArg}`);
+      assert.equal(bodyArg.includes(ghRepo), false, 'PR body must sanitize absolute repo path');
+      const issCommentCall = ghCalls.find((c) => c[0] === 'issue' && c[1] === 'comment');
+      assert.equal(issCommentCall[issCommentCall.indexOf('--body') + 1].includes(ghRepo), false, 'issue comment must sanitize repo path');
+      const stateMd = fs.readFileSync(path.join(ghRepo, '.herd', 'STATE.md'), 'utf8');
+      assert.match(stateMd, /https:\/\/github\.com\/example\/repo\/issues\/42/);
+      assert.match(stateMd, /https:\/\/github\.com\/example\/repo\/pull\/7/);
+      return 'verified GitHub issue/PR lifecycle, path sanitization, review merge gate, and git-record deletion';
     });
 
     // -------------------------------------------------------------------------

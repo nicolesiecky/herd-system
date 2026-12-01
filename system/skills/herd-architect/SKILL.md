@@ -32,7 +32,7 @@ You are **Panel 2: Architect (Gemini 4 Carbon High)**. You own deep structural r
 
 ## Execution Protocol
 
-1. Read `.herd/arch/REQ-NNN.md`, `.herd/BRIEF.md`, `.herd/PLAN.md`, `.herd/MEMORY.md`, and run `herd-ctl git-history --cwd "$PWD"` so you see prior repo decisions and reviews.
+1. Read `.herd/arch/REQ-NNN.md`, `.herd/BRIEF.md`, `.herd/PLAN.md`, `.herd/MEMORY.md`, and run `herd-ctl git-history --github --cwd "$PWD"` so you see prior repo decisions, open Issues/PRs, and reviews.
 2. Inspect primary source files, schemas, configs, and logs directly; run read-only diagnostics if needed.
 3. Consult [references/audit-checklists.md](./references/audit-checklists.md) for the requested kind (`arch`, `db-security`, `hard-bug`, `plan-review`), plus specialist skills when relevant:
    - `supabase-postgres-best-practices` for PostgreSQL/Supabase schemas, indexes, RLS, and locks
