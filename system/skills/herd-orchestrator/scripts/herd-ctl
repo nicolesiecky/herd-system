@@ -19,6 +19,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import json
+import math
 import os
 import posixpath
 import re
@@ -1066,6 +1067,85 @@ def read_usage_record(agent_id: str) -> dict[str, Any] | None:
         return None
 
 
+def _safe_top_models(raw_map: Any, limit: int = 4) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Normalize optional per-model token telemetry without failing on malformed values."""
+    if not isinstance(raw_map, dict):
+        return {}, []
+    parsed: list[dict[str, Any]] = []
+    for model_name, raw_val in raw_map.items():
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float, str)):
+            continue
+        try:
+            num = float(raw_val)
+        except (ValueError, TypeError):
+            continue
+        if not math.isfinite(num) or num <= 0:
+            continue
+        parsed.append({"model": str(model_name), "tokens": int(num)})
+    parsed.sort(key=lambda item: item["tokens"], reverse=True)
+    return raw_map, parsed[:limit]
+
+
+def _collect_colab_fallback_hint() -> dict[str, Any] | None:
+    """Inspect local Colab Maya / colab-cli state without claiming stale files are live."""
+    home = Path.home()
+    env_state_dir = os.environ.get("HERD_COLAB_STATE_DIR")
+    colab_state_dir = (
+        Path(env_state_dir).expanduser() if env_state_dir else home / ".config" / "herd" / "colab-maya"
+    )
+    configured_sessions: list[str] = []
+    live_sessions: list[str] = []
+    seen_sessions: set[str] = set()
+    if colab_state_dir.is_dir():
+        for p in sorted(colab_state_dir.glob("*.json")):
+            if not p.is_file() or p.name.endswith(".tmp"):
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict) or not isinstance(data.get("session"), str) or not data.get("preset"):
+                continue
+            sess_name = data["session"]
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}", sess_name):
+                continue
+            if sess_name in seen_sessions:
+                continue
+            seen_sessions.add(sess_name)
+            configured_sessions.append(sess_name)
+            try:
+                st = colab_session_status(sess_name)
+                if st.get("configured") and st.get("server_ready") and st.get("auth_enforced"):
+                    live_sessions.append(sess_name)
+            except Exception:
+                pass
+
+    env_colab_bin = os.environ.get("HERD_COLAB_BIN")
+    local_colab_bin = home / ".local" / "bin" / "colab"
+    has_colab_bin = bool(
+        (env_colab_bin and (shutil.which(env_colab_bin) or Path(env_colab_bin).expanduser().is_file()))
+        or shutil.which("colab")
+        or local_colab_bin.is_file()
+    )
+    cli_configured = False
+    sessions_file = home / ".config" / "colab-cli" / "sessions.json"
+    if has_colab_bin and sessions_file.is_file():
+        try:
+            sess_data = json.loads(sessions_file.read_text(encoding="utf-8"))
+            cli_configured = isinstance(sess_data, (dict, list)) and bool(sess_data)
+        except Exception:
+            cli_configured = False
+
+    if not (live_sessions or configured_sessions or cli_configured):
+        return None
+    return {
+        "backend": "colab",
+        "live_sessions": live_sessions,
+        "configured_sessions": configured_sessions,
+        "cli_configured": cli_configured,
+    }
+
+
 def parse_limit_entry(lim: dict[str, Any], window_hours: float | None = None) -> dict[str, Any]:
     raw_pct = float(lim.get("percent") or 0.0)
     used_pct = round(max(0.0, min(100.0, raw_pct * 100.0)), 2)
@@ -1200,8 +1280,9 @@ def collect_usage_snapshot(*, refresh: bool = False, policy: dict[str, Any] | No
     if agy_unavailable:
         today_tokens = int(agy_raw.get("todayTotalTokens") or 0)
         tok_cap = int(pol.get("agy_unavailable_token_soft_cap") or 40_000_000)
+        detail = "5h limit not reported" if not agy_5h else "empty resetsAt"
         notes.append(
-            f"AGY quota telemetry unavailable (empty resetsAt; linear burn inactive; {today_tokens:,} local tokens today)"
+            f"AGY quota telemetry unavailable ({detail}; linear burn inactive; {today_tokens:,} local tokens today)"
         )
         if today_tokens >= tok_cap and pacing == "GREEN":
             pacing = "PACE"
@@ -1214,12 +1295,29 @@ def collect_usage_snapshot(*, refresh: bool = False, policy: dict[str, Any] | No
     if not codex_active and codex_used >= pol["codex_soft_cap"]:
         notes.append(f"Codex at {codex_used}% (inactive; reviewer_backend={reviewer_backend})")
 
+    available_review_fallbacks: list[dict[str, Any]] = []
+    if codex_primary and codex_primary.get("used_pct") is not None and codex_used < pol["codex_soft_cap"] and reviewer_backend != "codex":
+        available_review_fallbacks.append(
+            {
+                "backend": "codex",
+                "used_pct": codex_used,
+                "remaining_pct": codex_primary["remaining_pct"],
+                "minutes_to_reset": codex_primary["minutes_to_reset"],
+            }
+        )
+    colab_hint = _collect_colab_fallback_hint()
+    if colab_hint:
+        available_review_fallbacks.append(colab_hint)
+
+    today_models_map, top_models_today = _safe_top_models(agy_raw.get("todayTokensByModel"))
+
     return {
         "checked_at": now_utc_iso(),
         "refresh_warning": refresh_warning,
         "pacing": pacing,
         "reasons": reasons,
         "notes": notes,
+        "available_review_fallbacks": available_review_fallbacks,
         "policy": pol,
         "agy": {
             "tier": agy_raw.get("tierLabel") or "-",
@@ -1231,7 +1329,8 @@ def collect_usage_snapshot(*, refresh: bool = False, policy: dict[str, Any] | No
             "burn_delta_5h_pct": burn_delta_pct,
             "today_prompts": agy_raw.get("todayPrompts", 0),
             "today_tokens": agy_raw.get("todayTotalTokens", 0),
-            "today_tokens_by_model": agy_raw.get("todayTokensByModel") or {},
+            "today_tokens_by_model": today_models_map,
+            "top_models_today": top_models_today,
         },
         "codex": {
             "tier": codex_raw.get("tierLabel") or "-",
@@ -1278,19 +1377,34 @@ def cmd_usage(args: argparse.Namespace) -> int:
             + (f" | linear expected {agy['expected_linear_5h_pct']:.1f}%" if agy["expected_linear_5h_pct"] is not None else "")
         )
     elif s5:
-        print(f"  AGY ({agy['tier']}) 5h Session : n/a (telemetry unavailable - empty resetsAt)")
+        print(f"  AGY ({agy['tier']}) 5h Session : n/a ({s5.get('telemetry_status', 'unavailable')})")
     else:
-        print(f"  AGY ({agy['tier']}) 5h Session : n/a (unavailable)")
+        print(f"  AGY ({agy['tier']}) 5h Session : n/a (not reported by CLI)")
     if wk and wk["used_pct"] is not None:
         print(f"  AGY ({agy['tier']}) 7d Weekly  : {wk['used_pct']:>5.1f}% used ({wk['remaining_pct']:.1f}% left) | resets in {fmt_mins(wk['minutes_to_reset'])}")
     elif wk:
         print(f"  AGY ({agy['tier']}) 7d Weekly  : n/a (telemetry unavailable - empty resetsAt)")
     print(f"  AGY Today               : {agy['today_prompts']} prompts | {agy['today_tokens']:,} tokens")
+    if agy.get("top_models_today"):
+        top_str = " · ".join(f"{m['model']} ({m['tokens']:,})" for m in agy["top_models_today"][:3])
+        print(f"  AGY Top Models Today    : {top_str}")
     if cp and cp["used_pct"] is not None:
         print(f"  Codex ({cdx['tier']}) {cp['label']:<11}: {cp['used_pct']:>5.1f}% used ({cp['remaining_pct']:.1f}% left) | resets in {fmt_mins(cp['minutes_to_reset'])}")
     else:
         print(f"  Codex ({cdx['tier']})            : n/a (unavailable)")
     print(f"  Codex Today             : {cdx['today_prompts']} prompts | {cdx['today_tokens']:,} tokens")
+    if snap.get("available_review_fallbacks"):
+        fb_parts: list[str] = []
+        for fb in snap["available_review_fallbacks"]:
+            if fb["backend"] == "codex":
+                fb_parts.append(f"--backend codex ({fb['remaining_pct']:.1f}% left)")
+            elif fb["backend"] == "colab":
+                if fb.get("live_sessions"):
+                    fb_parts.append(f"--backend colab (live: {', '.join(fb['live_sessions'])})")
+                else:
+                    fb_parts.append("--backend colab (inactive; start explicitly via `herd-ctl colab start`)")
+        if fb_parts:
+            print(f"  Review Fallbacks        : {' | '.join(fb_parts)}")
     print("-" * 80)
     return 0
 
@@ -2445,6 +2559,80 @@ def cmd_colab(args: argparse.Namespace) -> int:
     return proc.returncode
 
 
+def _select_fresh_reviewer_target(
+    *,
+    backend_override: str | None,
+    ultra: bool,
+    reviewer_term: dict[str, Any] | None,
+    is_codex_panel4: bool,
+    is_gemini_panel4: bool,
+    colab_client: str,
+    colab_state: dict[str, Any] | None,
+    seq_num: str,
+) -> tuple[str, str, str, str]:
+    """Resolve (requested_model, template_name, worker_name, handoff_role) for a fresh review worker."""
+    if backend_override == "colab":
+        mname = (colab_state or {}).get("model_name") or "glm53-flash-l"
+        return (
+            f"colab-maya ({mname})",
+            "codex-colab-maya" if colab_client == "codex" else "claude-colab-maya",
+            f"review-colab-{seq_num}",
+            "reviewer-colab",
+        )
+
+    effective_backend = backend_override
+    if effective_backend is None:
+        if is_codex_panel4:
+            effective_backend = "codex"
+        elif is_gemini_panel4:
+            effective_backend = "gemini"
+        elif reviewer_term is not None:
+            effective_backend = "claude"
+        else:
+            effective_backend = resolve_reviewer_backend()
+
+    effective_ultra = bool(ultra)
+    target_table = {
+        ("gemini", False): (
+            "gemini-4-carbon-high (Gemini Carbon Fallback)",
+            "gemini-reviewer-carbon",
+            f"review-gemini-{seq_num}",
+            "reviewer-gemini",
+        ),
+        ("gemini", True): (
+            "gemini-4-neon-xhigh (Gemini XHigh Gate)",
+            "gemini-reviewer-xhigh",
+            f"review-xhigh-{seq_num}",
+            "reviewer-xhigh",
+        ),
+        ("codex", False): (
+            "gpt-5.6-terra (MAX)",
+            "codex-reviewer",
+            f"review-codex-{seq_num}",
+            "reviewer-codex",
+        ),
+        ("codex", True): (
+            "gpt-5.6-terra (ULTRA)",
+            "codex-reviewer-ultra",
+            f"review-ultra-{seq_num}",
+            "reviewer-ultra",
+        ),
+        ("claude", False): (
+            "claude-sonnet-5-5-high (Claude Fallback)" if backend_override == "claude" else "Claude Sonnet 5.5 (High)",
+            "claude-reviewer",
+            f"review-claude-{seq_num}",
+            "reviewer-claude",
+        ),
+        ("claude", True): (
+            "claude-opus-5-5-high (Opus Gate)",
+            "claude-reviewer-opus",
+            f"review-opus-{seq_num}",
+            "reviewer-opus",
+        ),
+    }
+    return target_table[(effective_backend, effective_ultra)]
+
+
 def dispatch_review_impl(
     *,
     cwd: Path,
@@ -2458,12 +2646,18 @@ def dispatch_review_impl(
     backend: str | None = None,
     colab_session: str = "herd-g4",
     colab_client: str = "claude",
+    reuse_session: bool = False,
 ) -> None:
     herd_dir = find_herd_root(cwd)
     reviews_dir = herd_dir / "reviews"
     reviews_dir.mkdir(parents=True, exist_ok=True)
 
     backend_override = (backend or "").strip().lower() or None
+    if reuse_session and backend_override == "colab":
+        raise HerdError(
+            "Cannot --reuse-session with --backend colab; Colab Maya reviews always run in fresh scoped sessions.",
+            code=2,
+        )
 
     colab_state: dict[str, Any] | None = None
     if backend_override == "colab":
@@ -2484,13 +2678,16 @@ def dispatch_review_impl(
     cid, crole = caller_identity(terms)
 
     reviewer_term: dict[str, Any] | None = None
-    if backend_override in ("gemini", "codex", "claude", "colab"):
-        try:
-            reviewer_term = resolve_role_terminal("reviewer", terms, space_hint=space_hint, cwd_hint=cwd)
-        except HerdError:
-            reviewer_term = None
-    else:
+    try:
         reviewer_term = resolve_role_terminal("reviewer", terms, space_hint=space_hint, cwd_hint=cwd)
+    except HerdError:
+        reviewer_term = None
+
+    if reuse_session and reviewer_term is None:
+        raise HerdError(
+            "Cannot --reuse-session: no live Panel 4 reviewer terminal found in this space.",
+            code=1,
+        )
 
     panel4_model_label = (
         (reviewer_term.get("labels", {}).get("herd.model", "") if reviewer_term else "")
@@ -2516,69 +2713,57 @@ def dispatch_review_impl(
         reviewer_term and ("ULTRA" in panel4_upper or "OPUS" in panel4_upper or "XHIGH" in panel4_upper)
     )
 
+    # Default to a fresh zero-context session on every review to avoid burning tokens on prior chats.
+    fresh_context = not reuse_session
+    spawn_bg = (
+        fresh_context
+        or reviewer_term is None
+        or backend_override == "colab"
+        or (backend_override == "gemini" and (not is_gemini_panel4 or (ultra and not panel4_is_ultra)))
+        or (backend_override == "codex" and (not is_codex_panel4 or (ultra and not panel4_is_ultra)))
+        or (backend_override == "claude" and (is_codex_panel4 or is_gemini_panel4 or (ultra and not panel4_is_ultra)))
+        or (backend_override is None and ultra and not panel4_is_ultra)
+    )
+
     req_id, req_file = next_seq_file(reviews_dir, "REQ")
     seq_num = req_id.split("-")[1]
     rev_id = f"REV-{seq_num}"
     rev_file = reviews_dir / f"{rev_id}.md"
 
     g = git_info_safe(cwd, base)
-    effort_mode = "ultra" if ultra else "standard"
-    if backend_override == "colab":
-        mname = (colab_state or {}).get("model_name") or "glm53-flash-l"
-        requested_model = f"colab-maya ({mname})"
-    elif backend_override == "gemini":
-        requested_model = "gemini-4-neon-xhigh (Gemini XHigh Gate)" if ultra else "gemini-4-carbon-high (Gemini Carbon Fallback)"
-    elif backend_override == "codex":
-        requested_model = "gpt-5.6-terra (ULTRA)" if ultra else "gpt-5.6-terra (MAX)"
-    elif backend_override == "claude":
-        requested_model = "claude-opus-5-5-high (Opus Gate)" if ultra else "claude-sonnet-5-5-high (Claude Fallback)"
-    elif ultra:
-        requested_model = "gpt-5.6-terra (ULTRA)" if is_codex_panel4 else "claude-opus-5-5-high (Opus Gate)"
-    else:
-        requested_model = panel4_model_label
-
-    spec_ref = spec or (str(herd_dir / "BRIEF.md") if (herd_dir / "BRIEF.md").exists() else "(none provided)")
-    scope_text = scope or "Review uncommitted changes and/or specified ref for correctness, tests, security, and design."
-
-    spawn_bg = (
-        reviewer_term is None
-        or backend_override in ("gemini", "colab")
-        or (backend_override == "codex" and (not is_codex_panel4 or (ultra and not panel4_is_ultra)))
-        or (backend_override == "claude" and (is_codex_panel4 or is_gemini_panel4 or (ultra and not panel4_is_ultra)))
-        or (backend_override is None and ultra and not panel4_is_ultra)
-    )
     template_name = ""
     worker_name = ""
     handoff_role = "reviewer"
     if spawn_bg:
-        if backend_override == "colab":
-            template_name = "codex-colab-maya" if colab_client == "codex" else "claude-colab-maya"
-            worker_name = f"review-colab-{seq_num}"
-            handoff_role = "reviewer-colab"
-        elif backend_override == "gemini":
-            template_name = "gemini-reviewer-xhigh" if ultra else "gemini-reviewer-carbon"
-            worker_name = f"review-xhigh-{seq_num}" if ultra else f"review-gemini-{seq_num}"
-            handoff_role = "reviewer-xhigh" if ultra else "reviewer-gemini"
-        elif backend_override == "codex" or (backend_override is None and is_codex_panel4):
-            template_name = "codex-reviewer-ultra" if ultra else "codex-reviewer"
-            worker_name = f"review-ultra-{seq_num}" if ultra else f"review-codex-{seq_num}"
-            handoff_role = "reviewer-ultra" if ultra else "reviewer-codex"
-        else:
-            template_name = "claude-reviewer-opus" if ultra else "claude-reviewer"
-            worker_name = f"review-opus-{seq_num}" if ultra else f"review-claude-{seq_num}"
-            handoff_role = "reviewer-opus" if ultra else "reviewer-claude"
+        effort_mode = "ultra" if ultra else "standard"
+        requested_model, template_name, worker_name, handoff_role = _select_fresh_reviewer_target(
+            backend_override=backend_override,
+            ultra=ultra,
+            reviewer_term=reviewer_term,
+            is_codex_panel4=is_codex_panel4,
+            is_gemini_panel4=is_gemini_panel4,
+            colab_client=colab_client,
+            colab_state=colab_state,
+            seq_num=seq_num,
+        )
+    else:
+        effort_mode = "ultra" if (ultra or panel4_is_ultra) else "standard"
+        requested_model = panel4_model_label
 
+    spec_ref = spec or (str(herd_dir / "BRIEF.md") if (herd_dir / "BRIEF.md").exists() else "(none provided)")
+    scope_text = scope or "Review uncommitted changes and/or specified ref for correctness, tests, security, and design."
     agent_flag = f" --agent {template_name}" if (spawn_bg and template_name) else ""
     safe_cwd = redact_repo_path(cwd, cwd)
     safe_spec_ref = redact_repo_path(spec_ref, cwd)
     safe_rev_file = redact_repo_path(rev_file, cwd)
     safe_scope_text = sanitize_herd_doc_text(scope_text, cwd)
+    ctx_mode = "fresh" if spawn_bg else "reuse-session"
     brief = (
         f"# Independent Review Request (`{req_id}` -> `{rev_id}`)\n\n"
         f"- **Workspace**: `{safe_cwd}`\n"
         f"- **Git Branch / HEAD**: `{g['branch']}` @ `{g['head']}`\n"
         f"- **Base Ref**: `{base or 'HEAD (working tree + index)'}`\n"
-        f"- **Requested Model / Mode**: `{requested_model}`\n"
+        f"- **Requested Model / Mode**: `{requested_model}` (`context={ctx_mode}`)\n"
         f"- **Spec / Brief**: `{safe_spec_ref}`\n"
         f"- **Output Verdict File**: `{safe_rev_file}`\n\n"
         f"## Review Scope\n{safe_scope_text}\n\n"
@@ -2595,7 +2780,7 @@ def dispatch_review_impl(
     req_file.write_text(brief, encoding="utf-8")
 
     prompt = (
-        f"Independent review `{rev_id}` in `{cwd}` (mode: {effort_mode.upper()}, model: {requested_model}).\n"
+        f"Independent review `{rev_id}` in `{cwd}` (mode: {effort_mode.upper()}, model: {requested_model}, context: {ctx_mode}).\n"
         f"Activate skill `herd-reviewer`, read `{req_file}`, inspect diffs/code/tests/security/design independently, "
         f"do NOT edit project code, write your structured verdict to `{rev_file}`, and record in Git (`herd-ctl git-record --role reviewer`)."
     )
@@ -2637,7 +2822,10 @@ def dispatch_review_impl(
                 f"Inspect with 'hc read {worker_name}'.",
                 code=1,
             )
-        print(f"Dispatched {handoff_role.upper()} review {rev_id} -> spawned {worker_name} ({run_res.get('address')}) | brief={req_file} | output={rev_file}")
+        print(
+            f"Dispatched {handoff_role.upper()} review {rev_id} -> spawned {worker_name} ({run_res.get('address')}) "
+            f"| context=fresh | brief={req_file} | output={rev_file}"
+        )
         if wait:
             hc_wait_timeout = timeout if timeout is not None else 420
             wait_cmd = ["hc", "wait", worker_name, "--timeout", str(hc_wait_timeout)]
@@ -2672,7 +2860,7 @@ def dispatch_review_impl(
         wait=wait,
         timeout=timeout,
     )
-    print(f"Dispatched {effort_mode.upper()} review {rev_id} -> reviewer ({reviewer_term['address']}) | brief={req_file} | output={rev_file}")
+    print(f"Dispatched {effort_mode.upper()} review {rev_id} -> reviewer ({reviewer_term['address']}) | context=reuse-session | brief={req_file} | output={rev_file}")
 
 
 def cmd_dispatch_review(args: argparse.Namespace) -> int:
@@ -2688,6 +2876,7 @@ def cmd_dispatch_review(args: argparse.Namespace) -> int:
         backend=args.backend,
         colab_session=getattr(args, "colab_session", "herd-g4"),
         colab_client=getattr(args, "colab_client", "claude"),
+        reuse_session=getattr(args, "reuse_session", False),
     )
     return 0
 
@@ -3944,6 +4133,7 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--backend", choices=["claude", "gemini", "codex", "colab"], help="Override reviewer backend for this dispatch (including explicit Colab Maya tunnel)")
     dr.add_argument("--colab-session", default="herd-g4", help="Colab Maya session name when --backend colab")
     dr.add_argument("--colab-client", choices=["claude", "codex"], default="claude", help="CLI harness when --backend colab")
+    dr.add_argument("--reuse-session", action="store_true", help="Send into existing Panel 4 session instead of spawning a fresh zero-context review chat")
     dr.add_argument("--cwd", default=os.getcwd())
     dr.add_argument("--space")
     dr.add_argument("--wait", action="store_true")

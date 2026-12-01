@@ -86,7 +86,7 @@ herd-ctl dispatch-architect plan-review .herd/PLAN.md --cwd "$PWD" --wait
    ```
 
 ### 4. Independent Review Gate (Panel 4 — Claude Sonnet/Opus 5.5)
-Never self-approve. Dispatch a strictly neutral review to Panel 4:
+Never self-approve. Dispatch a strictly neutral review in a **fresh zero-context session** (default on every call to avoid token bloat; `--reuse-session` only for explicit debug reuse):
 ```sh
 herd-ctl dispatch-review --cwd "$PWD" --scope "Verify feature X against .herd/BRIEF.md" --wait
 # Or ULTRA for security / DB migrations / releases / contested rounds:
