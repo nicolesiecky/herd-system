@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -1030,8 +1031,12 @@ def cmd_git_record(args: argparse.Namespace) -> int:
         if in_idx.returncode == 0:
             to_add.append(fpath)
             continue
-        staged_del = run_cmd(["git", "-C", str(repo_top), "diff", "--cached", "--name-only", "--", fpath], check=False)
-        if fpath in staged_del.stdout.splitlines():
+        staged_del = subprocess.run(
+            ["git", "-C", str(repo_top), "diff", "--cached", "--name-only", "-z", "--", fpath],
+            check=False,
+            capture_output=True,
+        )
+        if staged_del.returncode == 0 and bool(staged_del.stdout.strip(b"\x00")):
             continue
         raise HerdError(f"Path '{fpath}' does not exist in working tree or git index.", code=2)
 

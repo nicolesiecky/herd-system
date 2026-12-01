@@ -1180,43 +1180,86 @@ process.exit(1);
       const env = { ...BASE_ENV, PATH: `${ghBin}${path.delimiter}${process.env.PATH || ''}`, HERD_OBSIDIAN_VAULT: tmpVault };
 
       assertExit(runSync('git', ['-C', ghRepo, 'remote', 'add', 'origin', 'https://github.com/example/repo.git']), 0, 'add origin');
+      assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--herd-only', '--summary', 'seed initial main branch', '--no-memory-sync'], { env }), 0, 'seed main commit');
       assertExit(runSync('git', ['-C', ghRepo, 'checkout', '-b', 'feat/42-demo']), 0, 'checkout feat/42-demo');
 
-      // Verify git-record handles both staged deletions (git rm) and unstaged deletions (rm) cleanly
+      // Verify git-record handles staged deletions (git rm), directory deletions (git rm -r), non-ASCII names, and unstaged deletions cleanly
       fs.writeFileSync(path.join(ghRepo, 'obsolete.txt'), 'remove me\n', 'utf8');
       fs.writeFileSync(path.join(ghRepo, 'obsolete2.txt'), 'remove me too\n', 'utf8');
-      assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--files', 'obsolete.txt,obsolete2.txt', '--summary', 'add temp files', '--no-memory-sync'], { env }), 0, 'add temp files');
+      fs.mkdirSync(path.join(ghRepo, 'pkg'), { recursive: true });
+      fs.writeFileSync(path.join(ghRepo, 'pkg', 'mod.py'), 'x = 1\n', 'utf8');
+      fs.writeFileSync(path.join(ghRepo, 'zażółć.txt'), 'pl\n', 'utf8');
+      assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--files', 'obsolete.txt,obsolete2.txt,pkg,zażółć.txt', '--summary', 'add temp files', '--no-memory-sync'], { env }), 0, 'add temp files');
       assertExit(runSync('git', ['-C', ghRepo, 'rm', '-q', 'obsolete.txt']), 0, 'git rm obsolete.txt');
       assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--files', 'obsolete.txt', '--summary', 'remove obsolete.txt cleanly', '--no-memory-sync'], { env }), 0, 'git-record staged deletion');
+      assertExit(runSync('git', ['-C', ghRepo, 'rm', '-rq', 'pkg']), 0, 'git rm -r pkg');
+      assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--files', 'pkg', '--summary', 'remove pkg directory cleanly', '--no-memory-sync'], { env }), 0, 'git-record staged dir deletion');
+      assertExit(runSync('git', ['-C', ghRepo, 'rm', '-q', 'zażółć.txt']), 0, 'git rm non-ASCII file');
+      assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--files', 'zażółć.txt', '--summary', 'remove non-ASCII file cleanly', '--no-memory-sync'], { env }), 0, 'git-record non-ASCII deletion');
       fs.unlinkSync(path.join(ghRepo, 'obsolete2.txt'));
       assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--files', 'obsolete2.txt', '--summary', 'remove obsolete2.txt cleanly', '--no-memory-sync'], { env }), 0, 'git-record unstaged deletion');
 
-      // Embed an explicit host path in BRIEF.md to confirm compose_pr_body sanitizes it
+      // Embed an explicit host path in BRIEF.md & body-files to confirm every PR/Issue helper sanitizes it
       fs.writeFileSync(path.join(ghRepo, '.herd', 'BRIEF.md'), `# Brief\nWorkspace path: ${ghRepo}/src/app.ts\n`, 'utf8');
+      const bodyFileLeak = path.join(ghRoot, 'body-with-path.md');
+      fs.writeFileSync(bodyFileLeak, `Report path: ${ghRepo}/src/secret.ts\n`, 'utf8');
 
       assertExit(runSync('herd-ctl', ['issue', 'create', '--cwd', ghRepo, '--title', 'Add demo flow', '--label', 'enhancement'], { env }), 0, 'issue create');
       const issLs = runSync('herd-ctl', ['issue', 'ls', '--cwd', ghRepo, '--state', 'open'], { env });
       assertExit(issLs, 0, 'issue ls');
       assert.match(issLs.stdout, /#42/);
       assertExit(runSync('herd-ctl', ['issue', 'comment', '--cwd', ghRepo, '--issue', '#42', '--body', `Note from ${ghRepo}/docs.md`], { env }), 0, 'issue comment');
+      assertExit(runSync('herd-ctl', ['issue', 'comment', '--cwd', ghRepo, '--issue', '42', '--body-file', bodyFileLeak], { env }), 0, 'issue comment --body-file');
 
       const prCreate = runSync('herd-ctl', ['pr', 'create', '--cwd', ghRepo, '--title', 'Demo PR'], { env });
       assertExit(prCreate, 0, 'pr create');
       assert.match(prCreate.stdout, /pull\/7/);
+      assertExit(runSync('herd-ctl', ['pr', 'comment', '--cwd', ghRepo, '--pr', '7', '--body', `PR note ${ghRepo}/a.ts`], { env }), 0, 'pr comment --body');
+      assertExit(runSync('herd-ctl', ['pr', 'comment', '--cwd', ghRepo, '--pr', '7', '--body-file', bodyFileLeak], { env }), 0, 'pr comment --body-file');
+
+      // CLI option injection rejected
+      assertExit(runSync('herd-ctl', ['pr', 'merge', '--cwd', ghRepo, '--pr=--admin'], { env }), 2, 'reject --pr=--admin');
+      assertExit(runSync('herd-ctl', ['pr', 'create', '--cwd', ghRepo, '--base=--bad'], { env }), 2, 'reject --base=--bad');
 
       const histGh = runSync('herd-ctl', ['git-history', '--cwd', ghRepo, '--github'], { env });
       assertExit(histGh, 0, 'git-history --github');
       assert.match(histGh.stdout, /Open GitHub Issues:/);
       assert.match(histGh.stdout, /Open GitHub Pull Requests:/);
 
-      // Review merge gate: block CHANGES_REQUESTED unless --force, allow APPROVE
-      fs.writeFileSync(path.join(ghRepo, '.herd', 'reviews', 'REV-001.md'), '# REV-001\n\n## Verdict\n\n**CHANGES_REQUESTED**\n', 'utf8');
-      const blockedMerge = runSync('herd-ctl', ['pr', 'merge', '--cwd', ghRepo, '--delete-branch'], { env });
-      assertExit(blockedMerge, 2, 'pr merge blocked by CHANGES_REQUESTED');
-
-      fs.writeFileSync(path.join(ghRepo, '.herd', 'reviews', 'REV-002.md'), '# REV-002\n\n## Verdict\n\n**APPROVE**\n', 'utf8');
+      // Fail-closed PR merge gate matrix:
+      // 1) Missing any REV-*.md must block by default
+      assertExit(runSync('herd-ctl', ['pr', 'merge', '--cwd', ghRepo, '--delete-branch'], { env }), 2, 'pr merge blocked when no REV-*.md exists');
+      // 2) Backticked CHANGES_REQUESTED + misleading prose APPROVE must block
+      fs.writeFileSync(path.join(ghRepo, '.herd', 'reviews', 'REV-001.md'), '# REV-001\n\n- **Verdict**: `CHANGES_REQUESTED`\n\nLater prose mentions Verdict: APPROVE.\n', 'utf8');
+      assertExit(runSync('herd-ctl', ['pr', 'merge', '--cwd', ghRepo, '--delete-branch'], { env }), 2, 'pr merge blocked by backticked CHANGES_REQUESTED');
+      // 3) UNKNOWN/unparseable verdict must block
+      fs.writeFileSync(path.join(ghRepo, '.herd', 'reviews', 'REV-001.md'), '# REV-001\n\n## Verdict\n\nTBD\n', 'utf8');
+      assertExit(runSync('herd-ctl', ['pr', 'merge', '--cwd', ghRepo, '--delete-branch'], { env }), 2, 'pr merge blocked by UNKNOWN verdict');
+      // 4) Pending higher-numbered REQ-003 > REV-002 (APPROVE) must block
+      fs.writeFileSync(path.join(ghRepo, '.herd', 'reviews', 'REV-002.md'), '# REV-002\n\n## Verdict\n\n**`APPROVE`**\n', 'utf8');
+      fs.writeFileSync(path.join(ghRepo, '.herd', 'reviews', 'REQ-003.md'), '# REQ-003 pending\n', 'utf8');
+      assertExit(runSync('herd-ctl', ['pr', 'merge', '--cwd', ghRepo, '--delete-branch'], { env }), 2, 'pr merge blocked when REQ-003 > REV-002');
+      fs.unlinkSync(path.join(ghRepo, '.herd', 'reviews', 'REQ-003.md'));
+      // 5) Succeeds once branch-local REV-002 is APPROVE with no pending REQ
       assertExit(runSync('herd-ctl', ['pr', 'merge', '--cwd', ghRepo, '--delete-branch'], { env }), 0, 'pr merge after APPROVE');
+
+      // 6) Ancestor REV inherited untouched from main on a new branch with new code commit must block without --force
+      assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'reviewer', '--files', '.herd/reviews/REV-002.md', '--summary', 'commit REV-002', '--no-memory-sync'], { env }), 0, 'commit REV-002');
+      assertExit(runSync('git', ['-C', ghRepo, 'checkout', '-q', 'main']), 0, 'checkout main');
+      assertExit(runSync('git', ['-C', ghRepo, 'merge', '-q', '--ff-only', 'feat/42-demo']), 0, 'ff main');
+      assertExit(runSync('git', ['-C', ghRepo, 'checkout', '-qb', 'feat/43-unreviewed']), 0, 'branch feat/43-unreviewed');
+      fs.writeFileSync(path.join(ghRepo, 'new_code.txt'), 'unreviewed work\n', 'utf8');
+      assertExit(runSync('herd-ctl', ['git-record', '--cwd', ghRepo, '--role', 'orchestrator', '--files', 'new_code.txt', '--summary', 'unreviewed commit', '--no-memory-sync'], { env }), 0, 'commit unreviewed code');
+      assertExit(runSync('herd-ctl', ['pr', 'merge', '--cwd', ghRepo, '--base', 'main'], { env }), 2, 'pr merge blocked on stale inherited REV-002');
+
       assertExit(runSync('herd-ctl', ['issue', 'close', '--cwd', ghRepo, '--issue', '42', '--comment', 'Closed via PR #7'], { env }), 0, 'issue close');
+
+      // Non-GitHub origin skips spawning gh in git-history --github
+      const ghCountBeforeNonGh = fs.readFileSync(ghLog, 'utf8').trim().split(/\r?\n/).length;
+      assertExit(runSync('git', ['-C', ghRepo, 'remote', 'set-url', 'origin', 'https://gitlab.example/team/repo.git']), 0, 'set gitlab origin');
+      assertExit(runSync('herd-ctl', ['git-history', '--cwd', ghRepo, '--github'], { env }), 0, 'git-history --github on non-GitHub remote');
+      const ghCountAfterNonGh = fs.readFileSync(ghLog, 'utf8').trim().split(/\r?\n/).length;
+      assert.equal(ghCountAfterNonGh, ghCountBeforeNonGh, 'non-GitHub remote must not invoke gh');
 
       const ghCalls = fs.readFileSync(ghLog, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
       const prCall = ghCalls.find((c) => c[0] === 'pr' && c[1] === 'create');
@@ -1224,12 +1267,21 @@ process.exit(1);
       const bodyArg = prCall[prCall.indexOf('--body') + 1];
       assert.ok(bodyArg.startsWith('Closes #42'), `PR body must auto-prepend Closes #42 from branch: ${bodyArg}`);
       assert.equal(bodyArg.includes(ghRepo), false, 'PR body must sanitize absolute repo path');
-      const issCommentCall = ghCalls.find((c) => c[0] === 'issue' && c[1] === 'comment');
-      assert.equal(issCommentCall[issCommentCall.indexOf('--body') + 1].includes(ghRepo), false, 'issue comment must sanitize repo path');
+      const issCommentCalls = ghCalls.filter((c) => c[0] === 'issue' && c[1] === 'comment');
+      assert.equal(issCommentCalls.length, 2);
+      for (const c of issCommentCalls) {
+        assert.equal(c[c.indexOf('--body') + 1].includes(ghRepo), false, 'issue comment must sanitize repo path');
+      }
+      const prCommentCalls = ghCalls.filter((c) => c[0] === 'pr' && c[1] === 'comment');
+      assert.equal(prCommentCalls.length, 2);
+      for (const c of prCommentCalls) {
+        assert.equal(c.includes('--body-file'), false, 'pr comment must send sanitized --body instead of raw --body-file');
+        assert.equal(c[c.indexOf('--body') + 1].includes(ghRepo), false, 'pr comment must sanitize repo path');
+      }
       const stateMd = fs.readFileSync(path.join(ghRepo, '.herd', 'STATE.md'), 'utf8');
       assert.match(stateMd, /https:\/\/github\.com\/example\/repo\/issues\/42/);
       assert.match(stateMd, /https:\/\/github\.com\/example\/repo\/pull\/7/);
-      return 'verified GitHub issue/PR lifecycle, path sanitization, review merge gate, and git-record deletion';
+      return 'verified GitHub issue/PR lifecycle, fail-closed review merge gates, --body/--body-file path sanitization, option injection guard, and staged/dir/non-ASCII deletion record';
     });
 
     // -------------------------------------------------------------------------

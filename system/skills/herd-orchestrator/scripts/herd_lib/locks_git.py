@@ -477,7 +477,8 @@ def cmd_git_history(args: argparse.Namespace) -> int:
 
     if getattr(args, "github", False) and shutil.which("gh"):
         rem = run_cmd(["git", "-C", str(repo_top), "remote", "get-url", "origin"], check=False)
-        if rem.returncode == 0 and rem.stdout.strip():
+        rem_url = rem.stdout.strip().lower()
+        if rem.returncode == 0 and rem_url and ("github.com" in rem_url or bool(os.environ.get("GH_HOST"))):
             iss = run_cmd(["gh", "issue", "list", "--limit", "10"], cwd=repo_top, check=False, timeout=20)
             prs = run_cmd(["gh", "pr", "list", "--limit", "10"], cwd=repo_top, check=False, timeout=20)
             if iss.returncode == 0:
@@ -548,7 +549,7 @@ def _infer_issue_from_branch(repo_top: Path) -> str | None:
     if proc.returncode != 0:
         return None
     branch = proc.stdout.strip()
-    m = re.match(r"^(?:feat|fix|refactor|docs|chore)/(\d+)-", branch)
+    m = re.match(r"^(?:feat|fix|refactor|docs|chore|test|perf)/(\d+)(?:-|$)", branch)
     return m.group(1) if m else None
 
 
@@ -563,22 +564,111 @@ def _normalize_issue_num(raw: str | None) -> str | None:
     return cleaned
 
 
-def _latest_review_verdict(herd_dir: Path) -> tuple[str, str] | None:
+def _validate_cli_ref(raw: str | None, flag_name: str) -> str | None:
+    """Reject empty refs, whitespace/newlines, or leading hyphens that could inject CLI flags."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.startswith("-") or any(c in cleaned for c in ("\n", "\r", "\x00")) or any(ch.isspace() for ch in cleaned):
+        raise HerdError(f"Invalid {flag_name} '{raw}'. Must be a non-empty ref/number not starting with '-'.", code=2)
+    return cleaned
+
+
+def _read_sanitized_body_file(body_file: str, repo_top: Path) -> str:
+    p = Path(body_file).expanduser().resolve()
+    if not p.is_file():
+        raise HerdError(f"Body file not found: {p}", code=2)
+    return sanitize_herd_doc_text(p.read_text(encoding="utf-8"), repo_top)
+
+
+def _latest_review_verdict(herd_dir: Path) -> tuple[Path, int, str] | None:
     rev_rep = latest_md_file(herd_dir / "reviews", "REV-*.md")
     if not rev_rep:
         return None
+    m_num = re.match(r"^REV-(\d+)\.md$", rev_rep.name)
+    rev_num = int(m_num.group(1)) if m_num else 0
     text = rev_rep.read_text(encoding="utf-8")
-    m = re.search(
-        r"(?:##\s*Verdict\s*\n+\s*|\*\*Verdict\*\*:\s*|Verdict:\s*)\*{0,2}(APPROVE|CHANGES_REQUESTED|BLOCKED)\*{0,2}",
-        text,
-        re.I,
+
+    # Anchor strictly to "## Verdict" heading first so later body prose never masks a header verdict.
+    heading_match = re.search(r"(?im)^##\s*Verdict\s*\n+([^\n]+)", text)
+    if heading_match:
+        tok = re.match(r"^\s*(?:[-*]\s*)?[`*]{0,4}(APPROVE|CHANGES_REQUESTED|BLOCKED)[`*]{0,4}\b", heading_match.group(1), re.I)
+        return rev_rep, rev_num, tok.group(1).upper() if tok else "UNKNOWN"
+
+    head_lines = "\n".join(text.splitlines()[:25])
+    line_match = re.search(
+        r"(?im)^(?:[-*]\s*)?[`*]{0,4}Verdict[`*]{0,4}\s*:\s*[`*]{0,4}(APPROVE|CHANGES_REQUESTED|BLOCKED)[`*]{0,4}\b",
+        head_lines,
     )
-    if m:
-        return rev_rep.name, m.group(1).upper()
-    return rev_rep.name, "UNKNOWN"
+    if line_match:
+        return rev_rep, rev_num, line_match.group(1).upper()
+    return rev_rep, rev_num, "UNKNOWN"
+
+
+def _highest_req_seq(reviews_dir: Path) -> int:
+    if not reviews_dir.is_dir():
+        return 0
+    max_num = 0
+    for p in reviews_dir.iterdir():
+        m = re.match(r"^REQ-(\d+)\.md$", p.name)
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    return max_num
+
+
+def _verify_pr_merge_review_gate(repo_top: Path, *, explicit_base: str | None) -> None:
+    herd_dir = find_herd_root(repo_top)
+    latest_rev = _latest_review_verdict(herd_dir)
+    if latest_rev is None:
+        raise HerdError(
+            "Cannot merge PR: no independent REV-*.md review found in .herd/reviews/ (run `herd-ctl dispatch-review` or pass --force).",
+            code=2,
+        )
+    rev_path, rev_num, verdict = latest_rev
+    if verdict != "APPROVE":
+        raise HerdError(
+            f"Cannot merge PR: latest independent review {rev_path.name} is {verdict} (requires APPROVE; fix & re-review, or pass --force).",
+            code=2,
+        )
+
+    max_req = _highest_req_seq(herd_dir / "reviews")
+    if max_req > rev_num:
+        raise HerdError(
+            f"Cannot merge PR: pending unanswered review request REQ-{max_req:03d}.md postdates {rev_path.name}.",
+            code=2,
+        )
+
+    base_ref = explicit_base
+    if not base_ref:
+        for cand in ("origin/main", "main", "origin/master", "master"):
+            chk = run_cmd(["git", "-C", str(repo_top), "rev-parse", "--verify", "--quiet", cand], check=False)
+            if chk.returncode == 0:
+                base_ref = cand
+                break
+    if base_ref:
+        cur_branch = run_cmd(["git", "-C", str(repo_top), "rev-parse", "--abbrev-ref", "HEAD"], check=False).stdout.strip()
+        base_sha = run_cmd(["git", "-C", str(repo_top), "rev-parse", "--verify", "--quiet", base_ref], check=False).stdout.strip()
+        head_sha = run_cmd(["git", "-C", str(repo_top), "rev-parse", "--verify", "--quiet", "HEAD"], check=False).stdout.strip()
+        mb = run_cmd(["git", "-C", str(repo_top), "merge-base", base_ref, "HEAD"], check=False).stdout.strip()
+        if cur_branch != base_ref and base_sha and head_sha and mb and head_sha != mb:
+            rev_rel = rev_path.resolve().relative_to(repo_top).as_posix()
+            committed_on_branch = run_cmd(
+                ["git", "-C", str(repo_top), "diff", "--name-only", mb, "HEAD", "--", rev_rel],
+                check=False,
+            ).stdout.strip()
+            dirty_or_untracked = run_cmd(
+                ["git", "-C", str(repo_top), "status", "--porcelain", "--", rev_rel],
+                check=False,
+            ).stdout.strip()
+            if not committed_on_branch and not dirty_or_untracked:
+                raise HerdError(
+                    f"Cannot merge PR: {rev_path.name} was inherited unchanged from '{base_ref}' before this branch's commits; run a fresh review on this branch (or pass --force).",
+                    code=2,
+                )
 
 
 def compose_pr_body(cwd: Path, base: str | None, *, issue: str | None = None, summary: str | None = None) -> str:
+    safe_base = _validate_cli_ref(base, "--base")
     herd_dir = find_herd_root(cwd)
     parts: list[str] = []
     norm_issue = _normalize_issue_num(issue)
@@ -602,10 +692,10 @@ def compose_pr_body(cwd: Path, base: str | None, *, issue: str | None = None, su
         raw_rev = "\n".join(rev_rep.read_text(encoding="utf-8").splitlines()[:60])
         parts.append(f"## Panel 4 Independent Review (`{rev_rep.name}`)\n" + sanitize_herd_doc_text(raw_rev, cwd))
 
-    ref_range = f"{base}..HEAD" if base else "HEAD"
+    ref_range = f"{safe_base}..HEAD" if safe_base else "HEAD"
     log_p = run_cmd(["git", "-C", str(cwd), "log", ref_range, "-n15", "--oneline"], check=False)
     if log_p.returncode == 0 and log_p.stdout.strip():
-        parts.append("## Commits\n```text\n" + log_p.stdout.strip() + "\n```")
+        parts.append("## Commits\n```text\n" + sanitize_herd_doc_text(log_p.stdout.strip(), cwd) + "\n```")
 
     return "\n\n".join(parts) or "Automated Herd PR."
 
@@ -630,25 +720,26 @@ def cmd_pr(args: argparse.Namespace) -> int:
 
     if args.pr_action == "create":
         _require_github_origin(repo_top)
+        safe_base = _validate_cli_ref(args.base, "--base")
         cmd = ["gh", "pr", "create"]
         if args.title:
             cmd.extend(["--title", args.title])
-        if args.base:
-            cmd.extend(["--base", args.base])
+        if safe_base:
+            cmd.extend(["--base", safe_base])
         if args.draft:
             cmd.append("--draft")
         issue_ref = getattr(args, "issue", None)
         if not issue_ref and not getattr(args, "no_auto_issue", False):
             issue_ref = _infer_issue_from_branch(repo_top)
         if args.body_file:
-            cmd.extend(["--body-file", str(Path(args.body_file).resolve())])
+            cmd.extend(["--body", _read_sanitized_body_file(args.body_file, repo_top)])
         else:
             cmd.extend(
                 [
                     "--body",
                     compose_pr_body(
                         repo_top,
-                        args.base,
+                        safe_base,
                         issue=issue_ref,
                         summary=getattr(args, "body", None),
                     ),
@@ -663,13 +754,14 @@ def cmd_pr(args: argparse.Namespace) -> int:
 
     if args.pr_action == "comment":
         _require_github_origin(repo_top)
+        safe_pr = _validate_cli_ref(args.pr, "--pr")
         cmd = ["gh", "pr", "comment"]
-        if args.pr:
-            cmd.append(args.pr)
+        if safe_pr:
+            cmd.append(safe_pr)
         if args.body_file:
-            cmd.extend(["--body-file", str(Path(args.body_file).resolve())])
+            cmd.extend(["--body", _read_sanitized_body_file(args.body_file, repo_top)])
         elif args.body:
-            cmd.extend(["--body", args.body])
+            cmd.extend(["--body", sanitize_herd_doc_text(args.body, repo_top)])
         else:
             raise HerdError("Provide --body or --body-file.", code=2)
         proc = run_cmd(cmd, cwd=repo_top, timeout=60)
@@ -679,25 +771,20 @@ def cmd_pr(args: argparse.Namespace) -> int:
 
     if args.pr_action == "merge":
         _require_github_origin(repo_top)
-        latest_rev = _latest_review_verdict(find_herd_root(repo_top))
+        safe_pr = _validate_cli_ref(args.pr, "--pr")
+        safe_base = _validate_cli_ref(getattr(args, "base", None), "--base")
         if not getattr(args, "force", False):
-            if getattr(args, "require_review", False) and latest_rev is None:
-                raise HerdError("Cannot merge PR: no independent REV-*.md verdict found in .herd/reviews/.", code=2)
-            if latest_rev and latest_rev[1] in ("CHANGES_REQUESTED", "BLOCKED"):
-                raise HerdError(
-                    f"Cannot merge PR: latest independent review {latest_rev[0]} is {latest_rev[1]} (fix issues and re-review, or pass --force).",
-                    code=2,
-                )
+            _verify_pr_merge_review_gate(repo_top, explicit_base=safe_base)
         cmd = ["gh", "pr", "merge"]
-        if args.pr:
-            cmd.append(args.pr)
+        if safe_pr:
+            cmd.append(safe_pr)
         cmd.append(f"--{args.strategy}")
         if args.delete_branch:
             cmd.append("--delete-branch")
         proc = run_cmd(cmd, cwd=repo_top, timeout=60)
         if proc.stdout.strip():
             print(proc.stdout.strip())
-        append_state_link(repo_top, "GitHub Links", f"Merged PR ({args.pr or 'current-branch'}, strategy={args.strategy}) at {now_iso()}")
+        append_state_link(repo_top, "GitHub Links", f"Merged PR ({safe_pr or 'current-branch'}, strategy={args.strategy}) at {now_iso()}")
         return 0
 
     raise HerdError(f"Unknown pr action: {args.pr_action}", code=2)
@@ -711,7 +798,7 @@ def cmd_issue(args: argparse.Namespace) -> int:
     if args.issue_action == "create":
         cmd = ["gh", "issue", "create", "--title", args.title]
         if args.body_file:
-            cmd.extend(["--body-file", str(Path(args.body_file).resolve())])
+            cmd.extend(["--body", _read_sanitized_body_file(args.body_file, repo_top)])
         else:
             body_text = sanitize_herd_doc_text(
                 args.body or f"Created via `herd-ctl issue create` at {now_iso()}.",
@@ -744,7 +831,7 @@ def cmd_issue(args: argparse.Namespace) -> int:
             raise HerdError("--issue is required.", code=2)
         cmd = ["gh", "issue", "comment", issue_num]
         if args.body_file:
-            cmd.extend(["--body-file", str(Path(args.body_file).resolve())])
+            cmd.extend(["--body", _read_sanitized_body_file(args.body_file, repo_top)])
         elif args.body:
             cmd.extend(["--body", sanitize_herd_doc_text(args.body, repo_top)])
         else:
