@@ -1086,6 +1086,50 @@ def _safe_top_models(raw_map: Any, limit: int = 4) -> tuple[dict[str, Any], list
     return raw_map, parsed[:limit]
 
 
+def _collect_colab_fallback_hint() -> dict[str, Any] | None:
+    """Inspect local Colab Maya / colab-cli state without claiming stale files are live."""
+    home = Path.home()
+    colab_state_dir = home / ".config" / "herd" / "colab-maya"
+    configured_sessions: list[str] = []
+    live_sessions: list[str] = []
+    if colab_state_dir.is_dir():
+        for p in sorted(colab_state_dir.glob("*.json")):
+            if not p.is_file() or p.name.endswith(".tmp"):
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict) or not isinstance(data.get("session"), str) or not data.get("preset"):
+                continue
+            sess_name = data["session"]
+            configured_sessions.append(sess_name)
+            try:
+                st = colab_session_status(sess_name)
+                if st.get("configured") and st.get("server_ready") and st.get("auth_enforced"):
+                    live_sessions.append(sess_name)
+            except Exception:
+                pass
+
+    cli_configured = False
+    sessions_file = home / ".config" / "colab-cli" / "sessions.json"
+    if shutil.which("colab") and sessions_file.is_file():
+        try:
+            sess_data = json.loads(sessions_file.read_text(encoding="utf-8"))
+            cli_configured = isinstance(sess_data, (dict, list)) and bool(sess_data)
+        except Exception:
+            cli_configured = False
+
+    if not (live_sessions or configured_sessions or cli_configured):
+        return None
+    return {
+        "backend": "colab",
+        "live_sessions": live_sessions,
+        "configured_sessions": configured_sessions,
+        "cli_configured": cli_configured,
+    }
+
+
 def parse_limit_entry(lim: dict[str, Any], window_hours: float | None = None) -> dict[str, Any]:
     raw_pct = float(lim.get("percent") or 0.0)
     used_pct = round(max(0.0, min(100.0, raw_pct * 100.0)), 2)
@@ -1245,21 +1289,9 @@ def collect_usage_snapshot(*, refresh: bool = False, policy: dict[str, Any] | No
                 "minutes_to_reset": codex_primary["minutes_to_reset"],
             }
         )
-    colab_state_dir = Path.home() / ".config" / "herd" / "colab-maya"
-    active_colab_sessions: list[str] = []
-    if colab_state_dir.is_dir():
-        for p in sorted(colab_state_dir.glob("*.json")):
-            if p.is_file() and not p.name.endswith(".tmp"):
-                active_colab_sessions.append(p.stem)
-    colab_auth_configured = (Path.home() / ".config" / "colab-cli" / "sessions.json").is_file()
-    if active_colab_sessions or colab_auth_configured:
-        available_review_fallbacks.append(
-            {
-                "backend": "colab",
-                "active_sessions": active_colab_sessions,
-                "auth_configured": colab_auth_configured,
-            }
-        )
+    colab_hint = _collect_colab_fallback_hint()
+    if colab_hint:
+        available_review_fallbacks.append(colab_hint)
 
     today_models_map, top_models_today = _safe_top_models(agy_raw.get("todayTokensByModel"))
 
@@ -1351,10 +1383,10 @@ def cmd_usage(args: argparse.Namespace) -> int:
             if fb["backend"] == "codex":
                 fb_parts.append(f"--backend codex ({fb['remaining_pct']:.1f}% left)")
             elif fb["backend"] == "colab":
-                if fb.get("active_sessions"):
-                    fb_parts.append(f"--backend colab (active: {', '.join(fb['active_sessions'])})")
+                if fb.get("live_sessions"):
+                    fb_parts.append(f"--backend colab (live: {', '.join(fb['live_sessions'])})")
                 else:
-                    fb_parts.append("--backend colab (OAuth ready; run `herd-ctl colab start`)")
+                    fb_parts.append("--backend colab (inactive; start explicitly via `herd-ctl colab start`)")
         if fb_parts:
             print(f"  Review Fallbacks        : {' | '.join(fb_parts)}")
     print("-" * 80)

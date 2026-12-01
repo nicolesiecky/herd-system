@@ -1317,6 +1317,25 @@ process.exit(1);
       assertExit(listTypeRes, 0, 'usage --json with non-dict todayTokensByModel');
       assert.deepEqual(JSON.parse(listTypeRes.stdout).agy?.top_models_today, []);
 
+      // Empty/stale colab files must NOT be reported as live sessions or OAuth ready
+      const staleColabDir = path.join(schedHome, '.config', 'herd', 'colab-maya');
+      const staleCliDir = path.join(schedHome, '.config', 'colab-cli');
+      fs.mkdirSync(staleColabDir, { recursive: true });
+      fs.mkdirSync(staleCliDir, { recursive: true });
+      fs.writeFileSync(path.join(staleColabDir, 'stale-session.json'), '{}', 'utf8');
+      fs.writeFileSync(path.join(staleCliDir, 'sessions.json'), '{}', 'utf8');
+      const staleColabJson = JSON.parse(runSync('herd-ctl', ['usage', '--json', '--config', tmpSchedConfig], { env }).stdout);
+      assert.equal(
+        (staleColabJson.available_review_fallbacks || []).some((f) => f.backend === 'colab'),
+        false,
+        'empty/stale colab files must not produce a live colab fallback hint'
+      );
+      const staleColabText = runSync('herd-ctl', ['usage', '--config', tmpSchedConfig], { env });
+      assertExit(staleColabText, 0, 'usage text with stale colab files');
+      assert.equal(/OAuth ready|active:\s*stale-session/i.test(staleColabText.stdout), false);
+      fs.rmSync(staleColabDir, { recursive: true, force: true });
+      fs.rmSync(staleCliDir, { recursive: true, force: true });
+
       // Restore clean fixture before next test
       writeUsageFixture(schedHome, { agy5hPct: 0.1, codexPct: 0.1 });
       return 'verified AGY GREEN/PACE/HOLD, empty-resetsAt TELEMETRY_UNAVAILABLE + 40M token fallback, review fallback hints, malformed telemetry resilience, and provider-aware backend gating';
