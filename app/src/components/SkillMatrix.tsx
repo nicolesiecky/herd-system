@@ -45,7 +45,7 @@ const SUITE_DETAILS: Record<string, { scope: string; tools: string[] }> = {
   },
   'system-orchestration': {
     scope: 'Tests herd-ctl CLI, atomic locks, reviewer Git restrictions, worktrees, queue pacing, and parity.',
-    tools: ['py_compile + bash check-parity.sh', 'fcntl lock overlap block', '$HOME safety guards'],
+    tools: ['py_compile/compileall + check-parity.sh', 'fcntl lock overlap block', '$HOME safety guards'],
   },
   'obsidian-vault-graphify': {
     scope: 'Verifies Studio Vault Bases YAML, graph.json color groups, Global Graphify recall, and codebase-memory-mcp.',

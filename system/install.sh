@@ -106,6 +106,7 @@ if [ "$INIT_VAULT" -eq 1 ] && [ ! -f "$VAULT_DIR/00 - Studio HQ.md" ] && [ -d "$
 fi
 
 python3 -m py_compile "$HOME/.agents/skills/herd-orchestrator/scripts/herd-ctl"
+python3 -m compileall -q "$HOME/.agents/skills/herd-orchestrator/scripts/herd_lib"
 python3 -m py_compile "$HOME/.local/share/herd/colab-maya/colab_maya.py"
 
 if [ "$INSTALL_COLAB" -eq 1 ] && ! command -v colab >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/colab" ]; then
