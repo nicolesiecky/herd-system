@@ -45,14 +45,14 @@ const SUITE_DETAILS: Record<string, { scope: string; tools: string[] }> = {
   },
   'system-orchestration': {
     scope: 'Tests herd-ctl CLI, atomic locks, reviewer Git restrictions, worktrees, queue pacing, and parity.',
-    tools: ['py_compile + bash check-parity.sh', 'fcntl lock overlap block', '$HOME safety guards'],
+    tools: ['py_compile/compileall + check-parity.sh', 'fcntl lock overlap block', '$HOME safety guards'],
   },
   'obsidian-vault-graphify': {
     scope: 'Verifies Studio Vault Bases YAML, graph.json color groups, Global Graphify recall, and codebase-memory-mcp.',
     tools: ['YAML + JSON validation', 'graphify global list/query', 'Isolated memory learn/sync test'],
   },
   'live-4panel-agents': {
-    scope: 'Checks live 4-panel Herd System session, Carbon/Argon arch reports, Hydrogen tasks, and role-tagged commits.',
+    scope: 'Checks live 4-panel Herd System session, Carbon arch reports, Hydrogen tasks, and role-tagged commits.',
     tools: ['herd-ctl status --space', 'Lock conflict exit-2 proof', '4-role Git trailer verification'],
   },
 };

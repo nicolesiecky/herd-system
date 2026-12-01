@@ -313,8 +313,10 @@ async function main() {
       const realScript = fs.realpathSync(herdCtlBin);
       const env = { ...process.env, PYTHONPYCACHEPREFIX: pycacheDir };
       assertExit(runSync('python3', ['-m', 'py_compile', REPO_HERD_CTL], { env }), 0, 'py_compile repo herd-ctl');
+      assertExit(runSync('python3', ['-m', 'compileall', '-q', path.join(path.dirname(REPO_HERD_CTL), 'herd_lib')], { env }), 0, 'compileall repo herd_lib');
       assertExit(runSync('python3', ['-m', 'py_compile', realScript], { env }), 0, 'py_compile live herd-ctl');
-      return `compiled ${REPO_HERD_CTL} & ${realScript}`;
+      assertExit(runSync('python3', ['-m', 'compileall', '-q', path.join(path.dirname(realScript), 'herd_lib')], { env }), 0, 'compileall live herd_lib');
+      return `compiled ${REPO_HERD_CTL}, herd_lib & ${realScript}`;
     });
 
     await runCheck('cli.help_subcommands', 'cli', 'herd-ctl --help and subcommand parsers', () => {
@@ -360,7 +362,6 @@ async function main() {
       const aliasMap = [
         ['neon', status.roles.orchestrator.terminal],
         ['carbon', status.roles.architect.terminal],
-        ['argon', status.roles.architect.terminal],
         ['hydrogen', status.roles.executor.terminal],
         ['claude', status.roles.reviewer.terminal],
         ['sonnet', status.roles.reviewer.terminal],
@@ -380,7 +381,11 @@ async function main() {
       const badRole = runSync('herd-ctl', ['resolve', 'nonexistent-role', '--cwd', REPO_ROOT]);
       assertExit(badRole, 2, 'herd-ctl resolve invalid role');
       assert.match(badRole.stderr, /Unknown role/);
-      return `status JSON valid; ${resolvedCount} role aliases resolved; invalid role exit 2`;
+      const retiredArgon = runSync('herd-ctl', ['resolve', 'argon', '--cwd', REPO_ROOT]);
+      assertExit(retiredArgon, 2, 'herd-ctl resolve deprecated argon role');
+      assert.match(retiredArgon.stderr, /Unknown role/);
+      assert.equal(fs.existsSync(path.join(REPO_ROOT, 'system', 'herdr-core', 'templates', 'argon-architect.md')), false, 'retired argon-architect.md must not exist');
+      return `status JSON valid; ${resolvedCount} role aliases resolved; invalid/retired roles exit 2`;
     });
 
     await runCheck('cli.label_current_argv_priority', 'cli', 'label-current --auto prefers foreground.argv over scrollback mentions', () => {

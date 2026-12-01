@@ -4,7 +4,7 @@ description: >-
   Runs the 4-panel Herdr orchestration workflow from Panel 1 (Neon + internal
   Hydrogen). Use when the user asks to plan, implement, or orchestrate a task
   across the Herd panels (/herd, $herd, "herd", "orkiestruj", "orchestrate",
-  "zrób z zespołem", "prześlij do carbona/argona/codexa/claudy/executora"), or for any
+  "zrób z zespołem", "prześlij do carbona/codexa/claudy/executora"), or for any
   multi-step engineering build, bugfix, or audit entered into Panel 1 (Neon).
 ---
 
