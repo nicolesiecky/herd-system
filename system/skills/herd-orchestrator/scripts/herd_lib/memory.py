@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -1020,7 +1021,27 @@ def cmd_git_record(args: argparse.Namespace) -> int:
         print("Nothing to commit.")
         return 0
 
-    run_cmd(["git", "-C", str(repo_top), "add", "--", *files_to_stage])
+    to_add: list[str] = []
+    for fpath in files_to_stage:
+        target_p = repo_top / fpath
+        if target_p.exists() or target_p.is_symlink():
+            to_add.append(fpath)
+            continue
+        in_idx = run_cmd(["git", "-C", str(repo_top), "ls-files", "--error-unmatch", "--", fpath], check=False)
+        if in_idx.returncode == 0:
+            to_add.append(fpath)
+            continue
+        staged_del = subprocess.run(
+            ["git", "-C", str(repo_top), "diff", "--cached", "--name-only", "-z", "--", fpath],
+            check=False,
+            capture_output=True,
+        )
+        if staged_del.returncode == 0 and bool(staged_del.stdout.strip(b"\x00")):
+            continue
+        raise HerdError(f"Path '{fpath}' does not exist in working tree or git index.", code=2)
+
+    if to_add:
+        run_cmd(["git", "-C", str(repo_top), "add", "-A", "--", *to_add])
     cached_check = run_cmd(["git", "-C", str(repo_top), "diff", "--cached", "--quiet"], check=False)
     if cached_check.returncode == 0:
         print("Nothing to commit.")

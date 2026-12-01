@@ -52,10 +52,11 @@ Panel 1 (**Neon**) is the single command center where the user enters primary ta
   herd-ctl status --cwd "$PWD"
   herd-ctl usage --refresh
   ```
-- Inspect prior Git activity across all panels: `herd-ctl git-history --cwd "$PWD"`.
+- Inspect prior Git activity & GitHub state across all panels: `herd-ctl git-history --github --cwd "$PWD"` (plus `herd-ctl issue ls` and `herd-ctl pr ls` when a GitHub remote exists).
 - Query cross-project Studio Second-Brain (Obsidian Vault + Global Graphify + `.herd/`): `herd-ctl memory recall "<topic>" --cwd "$PWD"`.
 - If `.herd/STATE.md` exists: read `BRIEF.md`, `PLAN.md`, `STATE.md`, `MEMORY.md`, and `LOCKS.md`, then resume.
 - If `.herd/` does not exist: run `herd-ctl init "$PWD"` (initializes Git `main` + `.herd/`, safely skipping `$HOME`).
+- **Default GitHub Practice**: Whenever a GitHub `origin` remote is connected, automatically create/link a GitHub Issue (`herd-ctl issue create`) before non-trivial work and develop on a scoped branch/worktree (`feat/<issue>-...`, `fix/<issue>-...`) so every panel tracks project progress cleanly.
 
 ## The 6-Stage Orchestration Loop
 
@@ -100,7 +101,7 @@ herd-ctl dispatch-review --ultra --cwd "$PWD" --scope "Audit migration and auth 
 ### 6. Close, GitHub & Release
 - Release remaining locks (`herd-ctl lock release --cwd "$PWD" --owner neon-internal`).
 - Update `.herd/STATE.md` (`Phase: APPROVED`), commit `.herd/` updates, and refresh Studio Vault + Global Graphify (`herd-ctl memory sync --cwd "$PWD" --with-graph`).
-- When ready for GitHub PRs/Issues: `herd-ctl pr create`, `herd-ctl pr comment`, or `herd-ctl issue create`.
+- **Default GitHub Closure** (automatic whenever `origin` is a GitHub remote and `gh` is authenticated): push your branch, create or update the Pull Request (`herd-ctl pr create --issue <N> --title "..."`), attach review reports if needed (`herd-ctl pr comment --body-file .herd/reviews/REV-NNN.md`), and merge cleanly after `APPROVE` (`herd-ctl pr merge --delete-branch --require-review`). If a follow-up defect or tech-debt item surfaced, file it immediately with `herd-ctl issue create`.
 
 ## Never
 - Never self-approve your own implementation or skip Panel 4 review for non-trivial work.

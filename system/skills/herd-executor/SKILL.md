@@ -34,7 +34,7 @@ herd-ctl lock check --cwd "$PWD" --owner executor --files <comma,separated,paths
 
 ## Execution, Git Recording & Verification Loop
 
-1. Check recent repo history (`herd-ctl git-history --cwd "$PWD"`), `.herd/MEMORY.md`, and `.herd/tasks/<TASK-ID>.md`.
+1. Check recent repo history & active Issues (`herd-ctl git-history --github --cwd "$PWD"`), `.herd/MEMORY.md`, and `.herd/tasks/<TASK-ID>.md`.
 2. Implement cleanly within the exact allowed file list — do NOT spill over into neighboring modules owned by Neon.
 3. Run the relevant local checks (unit tests, linter, typecheck, or script dry-run) after your final edit.
 4. Record your work in Git so all panels have full visibility:

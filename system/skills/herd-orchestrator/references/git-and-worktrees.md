@@ -32,15 +32,22 @@ herd-ctl worktree list --cwd /path/to/repo
 herd-ctl worktree remove feat/payments --cwd /path/to/repo
 ```
 
-## 4. GitHub Pull Requests & Issues (`gh`)
+## 4. Default GitHub Issues & Pull Requests (`gh`)
+Whenever a repo has a GitHub `origin` remote (`gh auth status` active), panels use GitHub proactively without waiting to be asked:
 ```sh
-# Create PR with auto-assembled .herd/BRIEF.md + Architect ADR + Panel 4 REV verdict + commit log
-herd-ctl pr create --cwd "$PWD" --title "feat: implement payments" --draft
-
-# Post a review or ADR report directly onto an open PR
-herd-ctl pr comment --cwd "$PWD" --body-file .herd/reviews/REV-001.md
-
-# Track follow-up bugs / technical debt as GitHub Issues
-herd-ctl issue create --cwd "$PWD" --title "Fix edge case in webhook retry" --label bug
+# 1. Inspect project history alongside open Issues & PRs
+herd-ctl git-history --github --cwd "$PWD"
 herd-ctl issue ls --cwd "$PWD"
+herd-ctl pr ls --cwd "$PWD"
+
+# 2. Open or update a tracked GitHub Issue before non-trivial work (links .herd/STATE.md)
+herd-ctl issue create --cwd "$PWD" --title "Implement feature X" --label enhancement
+herd-ctl issue comment --cwd "$PWD" --issue 12 --body "Root cause / architecture plan in .herd/arch/ADR-001.md"
+
+# 3. Create PR on feature branch feat/<issue>-... (auto-adds Closes #<issue> + sanitized .herd/ reports)
+herd-ctl pr create --cwd "$PWD" --issue 12 --title "feat: implement feature X"
+
+# 4. Post independent review/ADR verdict onto an open PR, then merge only after APPROVE
+herd-ctl pr comment --cwd "$PWD" --body-file .herd/reviews/REV-001.md
+herd-ctl pr merge --cwd "$PWD" --delete-branch --require-review
 ```
