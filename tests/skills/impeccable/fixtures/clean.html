@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Checkgrid — Clean Fixture</title>
+  <style>
+    :root {
+      --bg: #090b0d;
+      --surface: #11161d;
+      --ink: #f3f6f9;
+      --muted: #a1aebc;
+      --mint: #4cfad3;
+      --lime: #c9e735;
+      --border: #1f2732;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "IBM Plex Sans", system-ui, sans-serif;
+      font-size: 16px;
+      line-height: 1.55;
+    }
+    main { max-width: 1080px; margin: 0 auto; padding: 48px 24px 64px; }
+    header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 20px; border-bottom: 1px solid var(--border); margin-bottom: 44px; }
+    .brand { font-weight: 700; font-size: 18px; }
+    nav a { color: var(--muted); text-decoration: none; margin-left: 20px; font-size: 14px; }
+    h1 { font-size: 42px; line-height: 1.12; margin: 0 0 18px; text-wrap: balance; max-width: 18ch; }
+    h2 { font-size: 26px; line-height: 1.25; margin: 44px 0 14px; text-wrap: balance; }
+    p { color: var(--muted); max-width: 62ch; margin: 0 0 22px; text-wrap: pretty; }
+    .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 36px; }
+    .btn-primary { background: var(--mint); color: #090b0d; font-weight: 600; font-size: 14px; padding: 11px 18px; border-radius: 6px; text-decoration: none; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 20px; }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 22px; }
+    .tag { display: inline-block; font-family: ui-monospace, monospace; font-size: 12px; color: var(--lime); margin-bottom: 8px; }
+    footer { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--border); font-size: 13px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">Checkgrid</div>
+      <nav><a href="#checks">Checks</a><a href="#report">Report</a></nav>
+    </header>
+    <section>
+      <h1>Deterministic checks for UI code</h1>
+      <p>Checkgrid validates rendered layout contrast, font hierarchy, and structural tokens before code lands on main.</p>
+      <div class="actions">
+        <a class="btn-primary" href="#checks">Inspect Checks</a>
+      </div>
+    </section>
+    <section id="checks">
+      <h2>Verification dimensions</h2>
+      <div class="grid">
+        <article class="panel"><span class="tag">TYPE-SCALE</span><p>Display headings step cleanly above sixteen-pixel body text for scan speed.</p></article>
+        <article class="panel"><span class="tag">SURFACE-FLAT</span><p>Hairline borders separate panels without nested frames or decorative glows.</p></article>
+      </div>
+    </section>
+    <footer id="report">Checkgrid · 2026 · MIT</footer>
+  </main>
+</body>
+</html>

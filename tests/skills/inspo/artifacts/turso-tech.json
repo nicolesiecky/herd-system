@@ -1,0 +1,12 @@
+{
+  "slug": "turso-tech",
+  "title": "Turso Tech",
+  "sourceUrl": "https://turso.tech",
+  "capturedAt": "2026-05-04",
+  "northstar": "Deep teal geometry on charcoal, crisp sans-serif precision, expansive digital stillness.",
+  "palette": ["#4cfad3", "#2c8c7c", "#4cdcbc", "#7a7c80", "#959899"],
+  "fonts": ["Inter", "Geist Mono"],
+  "mode": "dark",
+  "macrostructure": { "slug": "ecosystem-index", "label": "Ecosystem Index" },
+  "axes": { "paperBand": "dark", "displayClass": "grotesk-sans", "accentHue": "chromatic-other", "paperL": 20.4, "accentDeg": 174 }
+}

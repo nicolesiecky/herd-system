@@ -1,0 +1,21 @@
+{
+  "brief": "Editorial AI developer orchestration control plane and real-time multi-agent system dashboard with graph topology and clear high-contrast data hierarchy",
+  "filters": { "pageType": "landing", "mode": "dark", "vibe": "technical" },
+  "pick": { "macrostructure": { "slug": "ecosystem-index", "label": "Ecosystem Index" } },
+  "evidence": {
+    "sites": 24,
+    "paperBand": { "consensus": "dark", "share": 0.71 },
+    "displayClass": { "consensus": "grotesk-sans", "share": 0.88 },
+    "accentHue": { "consensus": "chromatic-other", "share": 0.54 },
+    "anchors": ["#eb0616", "#1cbc34", "#e8483a", "#fcd41f", "#14c1c2", "#4cfad3", "#ee4239", "#143cfb"]
+  },
+  "exemplars": [
+    { "slug": "github-blog", "palette": ["#eb0616", "#05991e", "#ebbe75", "#a27551", "#8f8cbc"], "fonts": ["Mona Sans"] },
+    { "slug": "huggingface-co", "palette": ["#fcd41f", "#1c3b68", "#f3d484", "#5472b0", "#b8b8bc"], "fonts": ["Source Sans Pro"] },
+    { "slug": "penpot-app", "palette": ["#14c1c2", "#166778", "#86f1f2", "#44417e", "#9896a6"], "fonts": ["Work Sans"] },
+    { "slug": "turso-tech", "palette": ["#4cfad3", "#2c8c7c", "#4cdcbc", "#7a7c80", "#959899"], "fonts": ["Inter"] },
+    { "slug": "thenounproject-com", "palette": ["#e99a0e", "#057144", "#eaa595", "#63669d", "#d2be9b"], "fonts": ["ArbeitMedium", "ArbeitRegular"] }
+  ],
+  "searchScreensQuery": "minimalist technical developer tool workstation topology",
+  "searchResultsTop": ["developer-apple-com", "unkey-com", "astro-build", "bolt-new", "circleci-com"]
+}

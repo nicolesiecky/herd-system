@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SignalDesk — Cook Render Target</title>
+  <style>
+    :root {
+      --bg: #090b0d;
+      --surface: #11161d;
+      --ink: #f3f6f9;
+      --muted: #a1aebc;
+      --accent: #4cfad3;
+      --border: #1f2732;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "IBM Plex Sans", system-ui, sans-serif;
+      font-size: 16px;
+      line-height: 1.55;
+    }
+    main { max-width: 1120px; margin: 0 auto; padding: 52px 24px 72px; }
+    header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 20px; border-bottom: 1px solid var(--border); margin-bottom: 44px; }
+    .brand { font-weight: 700; font-size: 18px; }
+    .meta { font-family: ui-monospace, monospace; font-size: 13px; color: var(--muted); }
+    h1 { font-size: 46px; line-height: 1.1; margin: 0 0 18px; text-wrap: balance; max-width: 18ch; }
+    p { color: var(--muted); max-width: 60ch; margin: 0 0 28px; text-wrap: pretty; }
+    .btn { display: inline-block; background: var(--accent); color: #090b0d; font-weight: 600; font-size: 14px; padding: 11px 18px; border-radius: 6px; text-decoration: none; }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-top: 44px; }
+    .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px; }
+    .tile h2 { font-size: 17px; margin: 0 0 8px; }
+    .tile p { font-size: 14px; margin: 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">SignalDesk</div>
+      <div class="meta">1440x900 COOK TARGET</div>
+    </header>
+    <section>
+      <h1>Visual verification against live references</h1>
+      <p>SignalDesk renders real build telemetry into Chromium stills and compares each viewport side by side against reference captures.</p>
+      <a class="btn" href="#stills">Open Stills</a>
+    </section>
+    <section class="grid" id="stills">
+      <article class="tile">
+        <h2>Desktop viewport</h2>
+        <p>Captures hero hierarchy, line wrapping, and hairline container alignment at 1440 pixels wide.</p>
+      </article>
+      <article class="tile">
+        <h2>Side-by-side frame</h2>
+        <p>Stacks reference left and live Chromium render right using ffmpeg padding without stretching aspect ratio.</p>
+      </article>
+      <article class="tile">
+        <h2>Static detector pass</h2>
+        <p>Audits computed typography, color contrast, and card flattening before review sign-off.</p>
+      </article>
+    </section>
+  </main>
+</body>
+</html>

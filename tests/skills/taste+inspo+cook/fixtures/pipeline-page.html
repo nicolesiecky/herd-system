@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en" data-type="software">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="site-kind" content="software" />
+  <meta name="page-type" content="software" />
+  <meta name="description" content="Herd Control combines inspo palette tokens, copy lint verification, and Chromium side-by-side stills." />
+  <title>Herd Control — Studio Pipeline</title>
+  <style>
+    :root {
+      --bg-base: #090b0d;
+      --bg-surface: #11161d;
+      --border: #1f2732;
+      --ink-primary: #f3f6f9;
+      --ink-muted: #a1aebc;
+      --mint: #4cfad3;
+      --lime: #c9e735;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg-base);
+      color: var(--ink-primary);
+      font-family: "IBM Plex Sans", system-ui, sans-serif;
+      font-size: 16px;
+      line-height: 1.55;
+      overflow-x: hidden;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 22px; }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 20px 0; border-bottom: 1px solid var(--border); }
+    .brand { font-weight: 700; font-size: 18px; }
+    nav { display: flex; gap: 18px; }
+    nav a { color: var(--ink-muted); text-decoration: none; font-size: 14px; }
+    main { padding: 52px 0 68px; }
+    h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.1; margin: 0 0 18px; max-width: 18ch; text-wrap: balance; }
+    h2 { font-size: 25px; line-height: 1.25; margin: 44px 0 14px; text-wrap: balance; }
+    p { color: var(--ink-muted); max-width: 60ch; margin: 0 0 22px; text-wrap: pretty; }
+    .cta { display: inline-block; background: var(--mint); color: #090b0d; font-weight: 600; font-size: 14px; padding: 11px 18px; border-radius: 6px; text-decoration: none; }
+    .panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 18px; margin-top: 18px; }
+    .panel { background: var(--bg-surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    .code-tag { display: inline-block; font-family: ui-monospace, monospace; font-size: 12px; color: var(--lime); margin-bottom: 8px; }
+    .panel h3 { font-size: 17px; margin: 0 0 8px; }
+    footer { border-top: 1px solid var(--border); padding: 22px 0 40px; font-size: 13px; color: var(--ink-muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">Herd Control</div>
+      <nav><a href="#tokens">Tokens</a><a href="#stills">Stills</a></nav>
+    </header>
+    <main>
+      <section>
+        <h1>Design tokens verified end to end</h1>
+        <p>Herd Control pairs reference color tokens with automated copy checks and headless Chromium side-by-side renders before any branch merges.</p>
+        <a class="cta" href="#tokens">Inspect Pipeline</a>
+      </section>
+      <section id="tokens">
+        <h2>Pipeline stages</h2>
+        <div class="panels">
+          <article class="panel">
+            <span class="code-tag">STAGE-INSPO</span>
+            <h3>Reference palette extraction</h3>
+            <p>Reads charcoal ground, mint accent, and lime status values directly from captured dark-mode developer sites.</p>
+          </article>
+          <article class="panel" id="stills">
+            <span class="code-tag">STAGE-COOK</span>
+            <h3>Chromium and ffmpeg stills</h3>
+            <p>Captures desktop and phone viewports and pairs them beside target references for visual inspection.</p>
+          </article>
+        </div>
+      </section>
+    </main>
+    <footer>Herd Control · 2026 · Privacy · Terms</footer>
+  </div>
+</body>
+</html>

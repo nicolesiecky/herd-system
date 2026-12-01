@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" data-type="software">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="site-kind" content="software" />
+  <meta name="page-type" content="software" />
+  <meta name="description" content="Railyard schedules local agent tasks, tracks file locks, and verifies repository diffs before commit." />
+  <title>Railyard — Local Task Runner</title>
+  <style>
+    :root {
+      --bg: #090b0d;
+      --surface: #11161d;
+      --ink: #f3f6f9;
+      --muted: #a1aebc;
+      --accent: #4cfad3;
+      --border: #1f2732;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "IBM Plex Sans", system-ui, sans-serif;
+      font-size: 16px;
+      line-height: 1.55;
+      overflow-x: hidden;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 20px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { font-weight: 700; font-size: 18px; }
+    nav { display: flex; gap: 20px; }
+    nav a { color: var(--muted); text-decoration: none; font-size: 14px; }
+    main { padding: 56px 0 64px; }
+    h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.1; margin: 0 0 18px; max-width: 18ch; text-wrap: balance; }
+    h2 { font-size: 26px; line-height: 1.25; margin: 48px 0 14px; text-wrap: balance; }
+    p { color: var(--muted); max-width: 60ch; margin: 0 0 22px; text-wrap: pretty; }
+    .cta { display: inline-block; background: var(--accent); color: #090b0d; font-weight: 600; font-size: 14px; padding: 11px 18px; border-radius: 6px; text-decoration: none; }
+    .rows { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 18px; margin-top: 20px; }
+    .row-card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 20px; }
+    .row-card h3 { font-size: 17px; margin: 0 0 8px; color: var(--ink); }
+    footer { border-top: 1px solid var(--border); padding: 24px 0 40px; font-size: 13px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">Railyard</div>
+      <nav>
+        <a href="#locks">Locks</a>
+        <a href="#checks">Checks</a>
+      </nav>
+    </header>
+    <main>
+      <section>
+        <h1>One lock table for every concurrent workspace</h1>
+        <p>Railyard records task ownership inside Git, blocks conflicting edits before any file changes, and prints machine-readable JSON summaries for CI pipelines.</p>
+        <a class="cta" href="#checks">Inspect Suite</a>
+      </section>
+      <section id="locks">
+        <h2>How concurrent edits stay isolated</h2>
+        <div class="rows">
+          <article class="row-card">
+            <h3>Atomic file locking</h3>
+            <p>Each worker acquires explicit paths under an exclusive flock descriptor so parallel dispatches stay disjoint.</p>
+          </article>
+          <article class="row-card" id="checks">
+            <h3>Viewport overflow checks</h3>
+            <p>Headless Chromium measures desktop and phone widths after build and blocks any element extending past the viewport.</p>
+          </article>
+        </div>
+      </section>
+    </main>
+    <footer>Railyard · 2026 · Privacy · Terms</footer>
+  </div>
+</body>
+</html>
